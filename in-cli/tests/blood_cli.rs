@@ -24,6 +24,10 @@ fn blood_executes_complete_files_and_refuses_partial_lowering() {
         // The fresh application in anomalyco/blood tools/k2-stage2.sh.
         ("namespace app;\npub fn main() -> u8 { 37 }", 37),
         (
+            "fn main() -> i64 { let masked = 53 & 15; (masked | 32) ^ 15 }",
+            42,
+        ),
+        (
             "pub fn main() -> u8 { if test_value(3, false) { 7 } else { 0 } }
           priv fn test_value(x: i64, flag: bool) -> bool { return (x * 2 == 6) == flag; }",
             0,
@@ -65,6 +69,7 @@ fn blood_executes_complete_files_and_refuses_partial_lowering() {
             "duplicate function",
         ),
         ("pub fn main() -> u8 { 256 }", "literal u8"),
+        ("fn main() -> i64 { true & 1 }", "operand types"),
         (
             "fn main() -> u8 { if 1 { 2 } else { 3 } }",
             "boolean condition",

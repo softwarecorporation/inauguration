@@ -1,14 +1,14 @@
 use super::decl::{
-    has_empty_braces, parse_class_block, parse_component_block, parse_extern_fn_block,
-    parse_fn_block, parse_interface_block, parse_struct_block,
+    has_empty_braces, parse_class_block, parse_component_block, parse_definition,
+    parse_extern_fn_block, parse_fn_block, parse_interface_block, parse_struct_block,
 };
 use super::expr::parse_module_expr;
-use super::lexer::{is_core_decl_item, normalize_human_in_source, split_top_level_items};
+use super::lexer::{is_core_decl_item, normalize_with_headers, split_top_level_items};
 use super::surface::{
-    binding_decl, in_standard_import_bindings, normalize_import_path, parse_in_surface_info,
+    binding_decl, in_standard_import_bindings, normalize_import_path,
     parse_in_surface_info_with_items,
 };
-use super::types::{parse_fn_header, parse_in_type};
+use super::types::{HumanHeader, parse_fn_header, parse_in_type};
 use super::util::*;
 use super::validate::{
     collect_top_level_type_names, desugar_method_calls, duplicate_top_level_names,
@@ -17,12 +17,12 @@ use super::validate::{
 };
 use crate::core_ir::{CoreModuleIdentity, Decl, Typ, UnifiedModule};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 struct ParsedInModule {
     module: UnifiedModule,
     pending_globals: HashSet<String>,
+    human: HashMap<String, HumanHeader>,
     empty_brace_fns: HashSet<String>,
     /// Each name this file received from a package its `use` lines import,
     /// with the import that provided it.
@@ -41,10 +41,12 @@ fn declaration_name(decl: &Decl) -> Option<&str> {
 
 fn parse_module_from_blocks<'a>(
     blocks: impl IntoIterator<Item = &'a (usize, String)>,
+    human_lines: &HashSet<usize>,
     mut counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
+    let mut human = HashMap::new();
     let mut empty_brace_fns = HashSet::new();
     for (start_line, block) in blocks {
         let before = decls.len();
@@ -67,8 +69,12 @@ fn parse_module_from_blocks<'a>(
                 type_params: vec![],
             });
         } else if line.starts_with("fn ") {
-            let (name, params, ret, body) = parse_fn_block(block, *start_line as u32)?;
-            if has_empty_braces(block) {
+            let mut header = human_lines.contains(start_line).then(HumanHeader::default);
+            let (name, params, ret, body) =
+                parse_definition(block, *start_line as u32, header.as_mut())?;
+            if let Some(header) = header {
+                human.insert(name.clone(), header);
+            } else if has_empty_braces(block) {
                 empty_brace_fns.insert(name.clone());
             }
             decls.push(Decl::Function {
@@ -199,6 +205,7 @@ fn parse_module_from_blocks<'a>(
     Ok(ParsedInModule {
         module: UnifiedModule::new(decls),
         pending_globals,
+        human,
         empty_brace_fns,
         package_decls: HashMap::new(),
     })
@@ -217,14 +224,16 @@ fn is_skipped_topology_block(line: &str) -> bool {
 
 fn parse_in_module_without_validation(
     source: &str,
-    source_path: Option<&std::path::Path>,
+    source_path: Option<&Path>,
 ) -> Result<ParsedInModule, String> {
-    let items = split_top_level_items(source)?;
-    parse_in_module_from_items(&items, source_path, None)
+    let normalized = normalize_with_headers(source)?;
+    let items = split_top_level_items(&normalized.text)?;
+    parse_in_root(&items, &normalized.human_lines, source_path, None)
 }
 
 fn parse_in_module_from_items(
     items: &[(usize, String)],
+    human_lines: &HashSet<usize>,
     source_path: Option<&std::path::Path>,
     counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
@@ -236,10 +245,12 @@ fn parse_in_module_from_items(
     let ParsedInModule {
         mut module,
         pending_globals,
+        human,
         empty_brace_fns,
         ..
     } = parse_module_from_blocks(
         items.iter().filter(|(_, text)| is_core_decl_item(text)),
+        human_lines,
         counts,
     )?;
     module.identity = identity;
@@ -310,16 +321,18 @@ fn parse_in_module_from_items(
     Ok(ParsedInModule {
         module,
         pending_globals,
+        human,
         package_decls,
         empty_brace_fns,
     })
 }
 
 /// Resolve private omitted-type metadata only after the complete import graph is available.
-fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<UnifiedModule, String> {
+fn resolve_in_types(parsed: ParsedInModule) -> Result<UnifiedModule, String> {
     let ParsedInModule {
         mut module,
         mut pending_globals,
+        human,
         empty_brace_fns,
         ..
     } = parsed;
@@ -351,6 +364,9 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
             _ => None,
         })
         .collect();
+    if !human.is_empty() {
+        super::inference::infer(&mut module, &human, &mut pending_globals, &structs)?;
+    }
     let fn_rets: HashMap<String, Typ> = module
         .decls
         .iter()
@@ -402,10 +418,19 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
             ));
         }
     }
-    desugar_method_calls(&mut module);
-    inline_const_values(&mut module);
-    super::record_view::lower(&mut module)?;
-    validate_module(&module, require_main)?;
+    Ok(module)
+}
+
+fn lower_and_validate(module: &mut UnifiedModule, require_main: bool) -> Result<(), String> {
+    desugar_method_calls(module);
+    inline_const_values(module);
+    super::record_view::lower(module)?;
+    validate_module(module, require_main)
+}
+
+fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<UnifiedModule, String> {
+    let mut module = resolve_in_types(parsed)?;
+    lower_and_validate(&mut module, require_main)?;
     Ok(module)
 }
 
@@ -490,11 +515,21 @@ pub(crate) fn validate_module(module: &UnifiedModule, require_main: bool) -> Res
 
 /// Parse and validate `.in` v0.2 source; returns human-readable errors as strings.
 pub fn parse_in_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
-    finalize_in_module(parsed, true)
+    finalize_in_module(parse_in_module_without_validation(source, None)?, true)
 }
 
-/// Preserve source-item order and the generated-binding prefix for canonical output.
+pub(crate) fn parse_in_with_foreign(
+    path: &Path,
+    source: &str,
+    foreign: Vec<Decl>,
+    require_main: bool,
+) -> Result<UnifiedModule, String> {
+    let mut parsed = parse_in_module_without_validation(source, Some(path))?;
+    parsed.module.decls.splice(0..0, foreign);
+    finalize_in_module(parsed, require_main)
+}
+
+/// Imported, foreign and generated declarations precede the root's own `.in` declarations.
 /// Finalization changes expressions/types, but preserves user declaration order/count.
 pub(crate) struct CanonicalSource {
     pub module: UnifiedModule,
@@ -503,11 +538,16 @@ pub(crate) struct CanonicalSource {
     pub counts: Vec<usize>,
 }
 
-pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSource, String> {
-    let normalized = normalize_human_in_source(source);
-    let items = split_top_level_items(&normalized)?;
+pub(crate) fn parse_in_source_for_canonical(
+    source: &str,
+    path: Option<&Path>,
+    foreign: Vec<Decl>,
+) -> Result<CanonicalSource, String> {
+    let normalized = normalize_with_headers(source)?;
+    let items = split_top_level_items(&normalized.text)?;
     let mut counts = Vec::new();
-    let parsed = parse_in_module_from_items(&items, None, Some(&mut counts))?;
+    let mut parsed = parse_in_root(&items, &normalized.human_lines, path, Some(&mut counts))?;
+    parsed.module.decls.splice(0..0, foreign);
     let user_count: usize = counts.iter().sum();
     let generated_count = parsed
         .module
@@ -515,7 +555,10 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
         .len()
         .checked_sub(user_count)
         .ok_or(".in: inconsistent source declaration provenance")?;
-    let module = finalize_in_module(parsed, true)?;
+    // Print typed source, not private operations like `#float32-floor`. The
+    // same lowered program must still pass validation before we emit text.
+    let module = resolve_in_types(parsed)?;
+    lower_and_validate(&mut module.clone(), true)?;
     Ok(CanonicalSource {
         module,
         items,
@@ -526,7 +569,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
 
 /// Parse library source without requiring a `main` entry point.
 pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
+    let parsed = parse_in_module_without_validation(source, None)?;
     finalize_in_module(parsed, false)
 }
 
@@ -555,10 +598,22 @@ fn parse_in_file_inner(
     if !seen.insert(key.clone()) {
         return Ok(Vec::new());
     }
-    let source = normalize_human_in_source(
-        &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
-    let surface = parse_in_surface_info(&source)?;
+    let source = normalize_with_headers(&read_source(path)?)?;
+    let items = split_top_level_items(&source.text)?;
+    let mut files = parse_in_imports(path, seen, &items)?;
+    files.push((
+        key,
+        parse_in_module_from_items(&items, &source.human_lines, Some(path), None)?,
+    ));
+    Ok(files)
+}
+
+fn parse_in_imports(
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+    items: &[(usize, String)],
+) -> Result<Vec<(PathBuf, ParsedInModule)>, String> {
+    let surface = parse_in_surface_info_with_items(items)?;
     let mut files = Vec::new();
     let mut emitted = HashSet::new();
     let mut scheduled = HashSet::new();
@@ -603,26 +658,30 @@ fn parse_in_file_inner(
             }
         }
     }
-    files.push((
-        key,
-        parse_in_module_without_validation(&source, Some(path))?,
-    ));
     Ok(files)
 }
 
-fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
-    let mut files = parse_in_file_inner(path, &mut HashSet::new())?;
-    // An initially empty visited set always includes the root file last.
-    let (_, root) = files
-        .pop()
-        .ok_or_else(|| format!("{}: missing root module", path.display()))?;
-    let identity = root.module.identity.clone();
+fn parse_in_root(
+    items: &[(usize, String)],
+    human_lines: &HashSet<usize>,
+    path: Option<&Path>,
+    counts: Option<&mut Vec<usize>>,
+) -> Result<ParsedInModule, String> {
+    let root = parse_in_module_from_items(items, human_lines, path, counts)?;
+    let Some(path) = path else { return Ok(root) };
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let files = parse_in_imports(path, &mut HashSet::from([key]), items)?;
+    if files.is_empty() {
+        return Ok(root);
+    }
+    let identity = root.module.identity;
     // A name that more than one file imports from one package is listed once,
     // with the package it comes from. Two packages that offer the same name
     // would replace each other silently.
-    let mut package_decls = root.package_decls.clone();
+    let mut package_decls = root.package_decls;
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
+    let mut human = root.human;
     let mut empty_brace_fns = HashSet::new();
     for parsed in files.into_iter().map(|(_, parsed)| parsed) {
         for decl in parsed.module.decls {
@@ -642,6 +701,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
             decls.push(decl);
         }
         pending_globals.extend(parsed.pending_globals);
+        human.extend(parsed.human);
         empty_brace_fns.extend(parsed.empty_brace_fns);
     }
     decls.extend(root.module.decls);
@@ -650,18 +710,26 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     Ok(ParsedInModule {
         module: UnifiedModule::with_identity(decls, identity),
         pending_globals,
+        human,
         empty_brace_fns,
         package_decls,
     })
 }
 
+fn read_source(path: &Path) -> Result<String, String> {
+    crate::compiler::read_source_text(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Read a `.in` file and parse to core IR.
 pub fn parse_in_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, true)
+    parse_in_with_foreign(path, &read_source(path)?, Vec::new(), true)
 }
 
 pub fn parse_in_library_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, false)
+    finalize_in_module(
+        parse_in_module_without_validation(&read_source(path)?, Some(path))?,
+        false,
+    )
 }
 
 #[cfg(test)]

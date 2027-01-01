@@ -80,10 +80,49 @@ fn native_inrt_builtin(wrapper: &str) -> Option<&'static str> {
         "in_str_concat" => Some(crate::inrt::INRT_STR_CONCAT),
         "in_str_eq" => Some(crate::inrt::INRT_STR_EQ),
         "in_str_contains" => Some(crate::inrt::INRT_STR_CONTAINS),
+        "in_str_starts_with" => Some(crate::inrt::INRT_STR_STARTS_WITH),
+        "in_str_ends_with" => Some(crate::inrt::INRT_STR_ENDS_WITH),
         "in_print" => Some(crate::inrt::INRT_PRINT),
         "in_print_int" => Some(crate::inrt::INRT_PRINT_INT),
         "in_int_to_string" => Some(crate::inrt::INRT_INT_TO_STRING),
         _ => None,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_string_predicates_match_dynamic_operands() {
+    let (blob, offsets) = crate::inrt::build_runtime_blob();
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    let wrappers = ["in_str_eq", "in_str_starts_with", "in_str_ends_with"];
+    let functions = wrappers.map(|wrapper| {
+        let name = native_inrt_builtin(wrapper).unwrap();
+        assert_eq!(crate::inrt::inrt_builtin_param_slots(name), Some(2));
+        let offset = offsets[name];
+        (wrapper.to_owned(), offset, blob.len() as u32 - offset)
+    });
+    rt.load(&blob, &functions, &[]).unwrap();
+    let instring = |s: &str| [s.len().to_le_bytes().as_slice(), s.as_bytes()].concat();
+    for text in ["", "abc", "é\0猫", "é\0犬"] {
+        for pattern in ["", "abc", "abcd", "ab", "bc", "b", "é\0", "\0猫", "é\0猫"] {
+            let a = instring(text);
+            let b = instring(pattern);
+            let args = [a.as_ptr() as i64, b.as_ptr() as i64];
+            let expected = [
+                text == pattern,
+                text.starts_with(pattern),
+                text.ends_with(pattern),
+            ];
+            for (wrapper, matches) in wrappers.into_iter().zip(expected) {
+                // Both length-prefixed buffers stay alive for this call.
+                let result = unsafe { rt.invoke(wrapper, &args) };
+                assert_eq!(
+                    result,
+                    Some(i64::from(matches)),
+                    "{wrapper}({text:?}, {pattern:?})"
+                );
+            }
+        }
     }
 }
 
@@ -166,6 +205,10 @@ pub(crate) fn emit_vec_push_words(
     words: usize,
 ) -> Result<(), String> {
     emitter.emit_u32(aarch64::add_imm64(0, aarch64::REG_SP, header_offset as u16));
+    if words == 1 {
+        emitter.emit_u32(aarch64::ldr64(1, aarch64::REG_SP, source_offset));
+        return emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_push", 0);
+    }
     emitter.emit_u32(aarch64::add_imm64(1, aarch64::REG_SP, source_offset as u16));
     emitter.emit_insns(&aarch64::load_i64(2, words as i64));
     emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_push_words", 0)

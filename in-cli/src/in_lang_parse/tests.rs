@@ -258,6 +258,403 @@ fn rejects_malformed_param_without_type() {
 }
 
 #[test]
+fn human_vector_initializers_use_the_declared_layout() {
+    for source in [
+        "main:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
+        "main:\n  return total()\nfn total() -> Int:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
+    ] {
+        let module = parse_in_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let layout = module.decls.iter().find_map(|decl| {
+            let Decl::Function { body, .. } = decl else {
+                return None;
+            };
+            body.iter().find_map(|stmt| match stmt {
+                Stmt::Let(name, typ, _) if name == "v" => typ.as_ref(),
+                _ => None,
+            })
+        });
+        assert_eq!(layout, Some(&Typ::Vector(Box::new(Typ::Int))));
+    }
+    let error =
+        parse_in_source("main:\n  let a: [Int] = [20, 22]\n  let v: Vec<Int> = a\n  return v[0]\n")
+            .unwrap_err();
+    assert!(error.contains("type conflict"), "{error}");
+}
+
+#[test]
+fn human_record_literal_uses_vector_field_layout() {
+    let module = parse_in_source("struct Row { Vec<Int> items }\nmain:\n  let row = Row { items: [20, 22] }\n  let v = row.items\n  return v[0] + v[1]\n").unwrap();
+    let Decl::Function { body, .. } = module.decls.last().unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(&body[1], Stmt::Let(name, Some(Typ::Vector(item)), _) if name == "v" && **item == Typ::Int)
+    );
+    let array =
+        parse_in_source("main:\n  var a: [Int] = [0, 0]\n  a = [20, 22]\n  return a[0] + a[1]\n")
+            .unwrap();
+    let Decl::Function { body, .. } = &array.decls[0] else {
+        panic!()
+    };
+    assert!(matches!(&body[0], Stmt::Let(_, Some(Typ::Array(item)), _) if **item == Typ::Int));
+}
+
+#[test]
+fn human_signatures_and_locals_become_explicit_after_inference() {
+    let source =
+        "main:\n  let total = add(2, 3)\n  return total\n@pure\nadd(a, b):\n  return a + b\n";
+    let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+    assert!(
+        canonical.contains("fn add(a: Int, b: Int) -> Int"),
+        "{canonical}"
+    );
+    assert!(canonical.contains("fn main() -> Int"), "{canonical}");
+    assert!(
+        canonical.contains("let total: Int = add(2, 3)"),
+        "{canonical}"
+    );
+    assert_eq!(
+        parse_in_source(source).unwrap(),
+        parse_in_source(&canonical).unwrap()
+    );
+    assert_eq!(
+        crate::in_canonical::canonicalize_in_source(&canonical).unwrap(),
+        canonical
+    );
+    assert_eq!(
+        parse_in_surface_info(source)
+            .unwrap()
+            .orchestration
+            .annotations[0]
+            .target
+            .as_deref(),
+        Some("add")
+    );
+}
+
+#[test]
+fn human_constraints_flow_through_calls_returns_and_scopes() {
+    for (source, signature) in [
+        (
+            "main:\n  return relay(\"red\")\nrelay(a):\n  let saved = a\n  return echo(saved)\necho(value):\n  return value",
+            "fn echo(value: String) -> String",
+        ),
+        (
+            "fn main() -> Bool { return relay(true); }\nrelay(a):\n  return !a",
+            "fn relay(a: Bool) -> Bool",
+        ),
+        (
+            "zero(x):\n  return !x\nmain:\n  return zero(0)",
+            "fn zero(x: Int) -> Bool",
+        ),
+        (
+            "main:\n  return zero(-0.0)\nzero(x):\n  return !x",
+            "fn zero(x: Float) -> Bool",
+        ),
+        (
+            "keep(x):\n  let copy = x\n  return copy\nfn main() -> Int { return keep(7); }",
+            "fn keep(x: Int) -> Int",
+        ),
+        (
+            "main:\n  return sum(2, 0.5)\nsum(x, y):\n  return x + y",
+            "fn sum(x: Int, y: Float) -> Float",
+        ),
+        (
+            "choose(x):\n  return if x > 3.25 { x } else { 3.1 }\nmain:\n  let v: f32 = 42.25\n  return choose(v).to_int()",
+            "fn choose(x: f32) -> f32",
+        ),
+        (
+            "choose(x, n):\n  return if x > n { -3.1 } else { x }\nmain:\n  let v: f32 = 42.25\n  return choose(v, 50).to_int()",
+            "fn choose(x: f32, n: Int) -> f32",
+        ),
+        (
+            "main:\n  let x: f32 = 42.25\n  let y = 1.5\n  let v = if x > y { x } else { y }\n  return v + x",
+            "let v: Float",
+        ),
+        (
+            "main:\n  return flip(false)\nflip(value):\n  if value:\n    let value = 4\n    return value\n  else:\n    return 7",
+            "fn flip(value: Bool) -> Int",
+        ),
+        (
+            "count(n):\n  if n == 0:\n    return 1\n  return count(n - 1)\nmain:\n  return count(3)",
+            "fn count(n: Int) -> Int",
+        ),
+        (
+            "mask(x):\n  return x << 2\nmain:\n  done",
+            "fn mask(x: Int) -> Int",
+        ),
+        (
+            "pick(buf):\n  buf[0] = 19\n  return buf[1]\nfn main(buf: Int) -> Int { return pick(buf); }",
+            "fn pick(buf: Int) -> Int",
+        ),
+        (
+            "pick(buf):\n  buf[0] = 19\n  return buf[1]\nmain:\n  return pick([0, 42])",
+            "fn pick(buf: [Int]) -> Int",
+        ),
+        (
+            "const ready = same(true)\nmain:\n  return ready\nsame(a):\n  return a",
+            "fn same(a: Bool) -> Bool",
+        ),
+        (
+            "choose(b):\n  return if b { 42 } else { 19 }\nmain:\n  return choose(true)",
+            "fn choose(b: Bool) -> Int",
+        ),
+        (
+            "main:\n  let a = false\n  let total = { let a = 3; 39 + a }\n  return total",
+            "let a: Int = 3",
+        ),
+        (
+            "distributed train:\n  done\nmain:\n  done",
+            "distributed fn train() -> void",
+        ),
+    ] {
+        let canonical = crate::in_canonical::canonicalize_in_source(source)
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(canonical.contains(signature), "{canonical}");
+    }
+}
+
+#[test]
+fn human_float_joins_preserve_width_through_recursion_and_canonical_replay() {
+    for (rate, step, width) in [
+        ("1.25", "price(n - 1) + 0.5", "Float"),
+        ("f32_from_bits(1067450368)", "price(n - 1)", "f32"),
+    ] {
+        for (condition, left, right) in [("n == 0", "rate()", step), ("n != 0", step, "rate()")] {
+            let source = format!(
+                "price(n):\n  return if {condition} {{ {left} }} else {{ {right} }}\nmain:\n  return price(3)\nrate():\n  return {rate}"
+            );
+            let canonical = crate::in_canonical::canonicalize_in_source(&source).unwrap();
+            assert!(
+                canonical.contains(&format!("fn price(n: Int) -> {width}")),
+                "{canonical}"
+            );
+            assert_eq!(
+                parse_in_source(&source).unwrap(),
+                parse_in_source(&canonical).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn human_match_float_literals_follow_the_other_arm_but_calls_keep_their_width() {
+    for (value, width) in [("2.5", "f32"), ("other()", "Float")] {
+        for arms in [
+            format!("true {{ rate() }} false {{ {value} }}"),
+            format!("false {{ {value} }} true {{ rate() }}"),
+        ] {
+            let source = format!(
+                "choose(b):\n  return match b {{ {arms} }}\nmain:\n  return choose(false).to_bits()\nrate():\n  return f32_from_bits(1067450368)\nother():\n  return 2.5"
+            );
+            let canonical = crate::in_canonical::canonicalize_in_source(&source).unwrap();
+            assert!(
+                canonical.contains(&format!("fn choose(b: Bool) -> {width}")),
+                "{canonical}"
+            );
+            assert_eq!(
+                parse_in_source(&source).unwrap(),
+                parse_in_source(&canonical).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn human_method_types_follow_receivers_and_canonical_calls_remain_source() {
+    for (source, signature, call) in [
+        (
+            "rounded(x):\n  return x.floor().to_int()\nmain:\n  let x: f32 = 42.75\n  return rounded(x)",
+            "fn rounded(x: f32) -> Int",
+            "x.floor().to_int()",
+        ),
+        (
+            "main:\n  return f32_from_bits(1109917696).to_int()",
+            "fn main() -> Int",
+            "f32_from_bits(1109917696).to_int()",
+        ),
+        (
+            "show(x):\n  return x.toStr()\nmain:\n  return show(42)",
+            "fn show(x: Int) -> String",
+            "x.toStr()",
+        ),
+        (
+            "struct Box { Int value }\nfn Box-read(b: Box) -> Int { return b.value; }\nread(b):\n  return b.read()\nmain:\n  let box = Box { value: 42 }\n  return read(box)",
+            "fn read(b: Box) -> Int",
+            "b.read()",
+        ),
+    ] {
+        let canonical = crate::in_canonical::canonicalize_in_source(source)
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(
+            canonical.contains(signature) && canonical.contains(call),
+            "{canonical}"
+        );
+        assert_eq!(
+            parse_in_source(source).unwrap(),
+            parse_in_source(&canonical).unwrap()
+        );
+        assert_eq!(
+            crate::in_canonical::canonicalize_in_source(&canonical).unwrap(),
+            canonical
+        );
+    }
+}
+
+#[test]
+fn typed_indented_closures_and_catches_preserve_brace_bindings() {
+    let body = "  let err = 41\n  let inc = fn(x: Int) -> Int { return x + 1; }\n  try { throw true; } catch err { let seen = err; }\n  return inc(err)";
+    let indented = format!("fn main() -> Int:\n{body}");
+    let braced = format!("fn main() -> Int {{\n{body}\n}}");
+    assert_eq!(
+        parse_in_source(&indented).unwrap(),
+        parse_in_source(&braced).unwrap()
+    );
+}
+
+#[test]
+fn human_closure_calls_use_their_own_signatures_and_return_scopes() {
+    for (source, expected) in [
+        (
+            "apply(x):\n  let f = fn(n: Int) -> Bool { return n == 42; }\n  let alias = f\n  return alias(x)\nmain:\n  done",
+            "fn apply(x: Int) -> Bool",
+        ),
+        (
+            "main:\n  let answer = (fn(n: Int) -> Int { return n; })(42)\n  return answer",
+            "let answer: Int",
+        ),
+        (
+            "capture(x):\n  let f = fn() -> Int { return x; }\n  f()\nmain:\n  done",
+            "fn capture(x: Int) -> void",
+        ),
+        (
+            "main:\n  let f = fn() -> Bool { let g = fn() -> Int { return 42; }; return g() == 42; }\n  let ok = f()\n  return 0",
+            "let ok: Bool",
+        ),
+    ] {
+        let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+        assert!(canonical.contains(expected), "{canonical}");
+        assert_eq!(
+            parse_in_source(source).unwrap(),
+            parse_in_source(&canonical).unwrap()
+        );
+    }
+}
+
+#[test]
+fn human_catch_bindings_shadow_only_inside_their_arm() {
+    let source = "main:\n  let err = 42\n  try { throw true; } catch err { let seen: Bool = err; }\n  return err";
+    let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+    assert!(canonical.contains("fn main() -> Int"), "{canonical}");
+    for source in [
+        "main:\n  let err = 42\n  try { throw true; } catch err { let seen = err; }\n  return err",
+        "main:\n  let err = fn() -> Int { return 42; }\n  try { throw true; } catch err { let seen = err(); }\n  return err()",
+        "unused(err):\n  try { throw true; } catch err { let seen: Bool = err; }\n  done\nmain:\n  done",
+    ] {
+        let error = parse_in_source(source).expect_err(source);
+        assert!(error.contains("cannot infer"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn human_inference_does_not_guess_or_relax_strict_declarations() {
+    for (source, reason) in [
+        (
+            "main:\n  let f = fn(x: Int) -> Int { return x; }\n  return f(true)",
+            "conflict",
+        ),
+        (
+            "main:\n  let f = fn() -> Int { return false; }\n  return f()",
+            "conflict",
+        ),
+        (
+            "main:\n  return (fn(x: Int) -> Int { return x; })()",
+            "expects 1",
+        ),
+        (
+            "main:\n  let f = fn() -> Int { return 42; }\n  let g = if true { f } else { missing }\n  return g()",
+            "conflict",
+        ),
+        ("main:\n  let f = missing()\n  return f()", "cannot infer"),
+        (
+            "main:\n  if true:\n    let x = 0\n   return 42",
+            "line 4: inconsistent indentation",
+        ),
+        (
+            "main:\n  if true:\n  return 42",
+            "expected an indented body",
+        ),
+        ("main:\n  let x: f32 = true\n  return x", "conflict"),
+        (
+            "add(a, a):\n  return a + a\nmain:\n  return add(2, 3)",
+            "duplicate parameter `a`",
+        ),
+        (
+            "bad(x:: Int):\n  return x\nmain:\n  return bad(1)",
+            "name: Type",
+        ),
+        ("bad(x) -> Int -> Bool:\n  done\nmain:\n  done", "-> Type"),
+        ("main:\n  return if true { 42 } else { false }", "conflict"),
+        (
+            "main:\n  return match true { true { f32_from_bits(1067450368) } false { false } }",
+            "conflict",
+        ),
+        (
+            "main:\n  return match true { true { 1.25 } false { 2 } }",
+            "conflict",
+        ),
+        (
+            "looping(b):\n  return if b { looping(false) } else { looping(true) }\nmain:\n  return looping(true)",
+            "cannot infer",
+        ),
+        (
+            "looping(b):\n  return if b { 1.25 } else { looping(true) + 0.5 }\nmain:\n  return looping(false)",
+            "cannot infer",
+        ),
+        (
+            "fn bad(a, b) -> Int { return a + b; }\nmain:\n  return bad(1, 2)",
+            "name: Type",
+        ),
+        (
+            "extern c fn foreign(a) -> Int;\nmain:\n  return foreign(3)",
+            "name: Type",
+        ),
+        ("unused(x):\n  return x\nmain:\n  done", "cannot infer"),
+        ("zero(x):\n  return !x\nmain:\n  done", "cannot infer"),
+        ("add(a,b):\n  return a + b\nmain:\n  done", "cannot infer"),
+        ("write(x):\n  x[0] = 42\nmain:\n  done", "cannot infer"),
+        (
+            "read(x):\n  return x[0]\nmain:\n  return read(true)",
+            "cannot index Bool",
+        ),
+        (
+            "looping():\n  return looping()\nmain:\n  return looping()",
+            "cannot infer",
+        ),
+        (
+            "same(x):\n  return x\nmain:\n  same(1)\n  return same(true)",
+            "conflict",
+        ),
+        (
+            "same(x: Bool):\n  return x\nmain:\n  return same(1)",
+            "conflict",
+        ),
+        (
+            "main:\n  if true:\n    return 1\n  return false",
+            "conflict",
+        ),
+        ("main:\n  let a = 3\n  a = false\n  return a", "conflict"),
+        (
+            "main:\n  return bad(true)\nbad(x):\n  return x + 1",
+            "conflict",
+        ),
+    ] {
+        let error = parse_in_source(source).expect_err(source);
+        assert!(error.contains(reason), "{source}: {error}");
+    }
+}
+
+#[test]
 fn rejects_duplicate() {
     let err = parse_in_source("fn main() -> void\nfn main() -> void\n").expect_err("dup");
     assert!(err.contains("duplicate"));
@@ -758,13 +1155,32 @@ fn file_import_merges_local_in_declarations() {
     )
     .expect("write main");
     let module = parse_in_file(&main).expect("parse imported file");
-    let _ = fs::remove_dir_all(&dir);
     assert!(
         module
             .decls
             .iter()
             .any(|decl| matches!(decl, Decl::Function { name, .. } if name == "helper"))
     );
+
+    // Only the importing file can tell the library which type to use.
+    fs::write(&lib, "helper(value):\n  return value\n").unwrap();
+    fs::write(&main, "import \"./lib.in\"\nmain:\n  return helper(23)\n").unwrap();
+    let module = parse_in_file(&main).unwrap();
+    assert!(module.decls.iter().any(|decl| matches!(decl,
+        Decl::Function { name, params, ret: Typ::Int, .. }
+        if name == "helper" && params == &[("value".into(), Typ::Int)]
+    )));
+    fs::write(
+        &main,
+        "import \"./lib.in\"\nmain:\n  helper(23)\n  return helper(false)\n",
+    )
+    .unwrap();
+    let error = parse_in_file(&main).unwrap_err();
+    assert!(
+        error.contains("argument 1 of `helper`") && error.contains("conflict"),
+        "{error}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -3847,6 +4263,59 @@ fn logical_not_result_facts_preserve_conditional_receiver_resolution() {
             report.reason_code.as_deref(),
             Some(code),
             "{source}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn human_loop_control_is_distinct_from_calls() {
+    let helpers = "fn break() -> void { return; }
+fn continue() -> void { return; }
+fn breakpoint(flag: Bool) -> void { return; }";
+    let human = format!(
+        "{helpers}
+main:
+  break()
+  continue()
+  var n = 2
+  while n > 0:
+    n -= 1
+    breakpoint n == 1
+    if n == 1:
+      continue
+    break
+  return n"
+    );
+    let explicit = format!(
+        "{helpers}
+fn main() -> Int {{
+  break(); continue();
+  var n: Int = 2;
+  while n > 0 {{
+    n -= 1;
+    breakpoint(n == 1);
+    if n == 1 {{ continue; }}
+    break;
+  }}
+  return n;
+}}"
+    );
+    assert_eq!(
+        parse_in_source(&human).unwrap(),
+        parse_in_source(&explicit).unwrap()
+    );
+}
+
+#[test]
+fn human_spaced_compound_assignments_match_explicit_updates() {
+    for op in ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^"] {
+        let human = format!("var bits = 9\nmain:\n  bits {op}= 2\n  return bits");
+        let explicit =
+            format!("var bits: Int = 9;\nfn main() -> Int {{ bits = bits {op} 2; return bits; }}");
+        assert_eq!(
+            parse_in_source(&human).unwrap(),
+            parse_in_source(&explicit).unwrap(),
+            "{human}"
         );
     }
 }

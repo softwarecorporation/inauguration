@@ -32,6 +32,9 @@ pub(crate) const INLINE_CONST: &str = "#rust-inline-const";
 pub(crate) const VECTOR_ALLOCATION: &str = "#vector-with-capacity";
 /// Transient Rust declaration ownership, consumed by integer normalization.
 pub(crate) const RUST_DECL_ORIGIN: &str = "#rust-declaration-origin";
+/// A `let x: T;` can be assigned once along each path. Keep the binding
+/// visible to lexical renaming until the Rust move pass checks those paths.
+pub(crate) const RUST_WRITE_ONCE: &str = "#rust-write-once";
 /// Compiler-generated output never resolves through source-language bindings.
 pub(crate) const COMPILER_PRINT: &str = "#print";
 pub(crate) const COMPILER_PRINT_INT: &str = "#print_int";
@@ -46,6 +49,15 @@ pub(crate) fn compiler_print_callee(name: &str) -> Option<&'static str> {
 }
 pub(crate) const BORROW: &str = "#rust-borrow";
 pub(crate) const METHOD_PREFIX: &str = "#receiver-method:";
+pub(crate) const RUST_CHAR_PATTERN: &str = "#rust-char-pattern:";
+pub(crate) const METHOD_MUTABLE_PLACE: &str = "#mutable-place";
+
+/// Binding mutability matters to the selected receiver, not to method lookup.
+pub(crate) fn receiver_name(name: &str) -> Option<&str> {
+    let method = name.strip_prefix(METHOD_PREFIX)?;
+    Some(method.strip_suffix(METHOD_MUTABLE_PLACE).unwrap_or(method))
+}
+
 /// Legacy source helpers become private operations only after lexical resolution.
 pub(crate) fn legacy_compiler_callee(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -218,6 +230,7 @@ impl Typ {
             return Typ::Array(Box::new(array.element.canonical()));
         }
         match self {
+            Typ::Named(name) if rust_references::uses_string_storage(name) => Typ::String,
             Typ::Named(name) if rust_floats::is_proof(name) => Typ::Float,
             Typ::Named(name)
                 if integer_type_name(name).is_some() || rust_integer_type_name(name).is_some() =>
@@ -244,6 +257,7 @@ impl Typ {
         match self {
             Typ::Named(name)
                 if rust_integer_type_name(name).is_some()
+                    || rust_references::uses_string_storage(name)
                     || rust_floats::is_proof(name)
                     || rust_references::decode(name).is_some()
                     || rust_boxes::address_payload(name).is_some()
@@ -359,6 +373,19 @@ pub(crate) fn bitwise_result_type(lhs: Option<Typ>, rhs: Option<Typ>) -> Option<
     }
 }
 
+/// Inspect the original type: a nominal Rust struct named `String` is not a string.
+pub(crate) fn string_view(typ: &Typ) -> bool {
+    match typ {
+        Typ::String => true,
+        Typ::Named(name) => rust_references::decode(name).is_some_and(|reference| {
+            reference.runtime == Typ::String
+                && (reference.referent == Typ::String
+                    || matches!(reference.referent, Typ::Named(name) if name == source_types::STR))
+        }),
+        _ => false,
+    }
+}
+
 /// A resolved comparison mismatch. Equality retains original type identity;
 /// numeric ordering accepts compatible scalar aliases and divergent operands.
 #[derive(Debug, PartialEq, Eq)]
@@ -379,13 +406,6 @@ pub(crate) fn comparison_operand_mismatch(
         // Rust &str keeps its existing String-view representation while unary
         // dispatch retains a separate source reference identity. Compare view
         // contents without weakening equality for nominal or width-bearing types.
-        let string_view = |typ: &Typ| match typ {
-            Typ::String => true,
-            Typ::Named(name) => rust_references::decode(name).is_some_and(|reference| {
-                reference.referent == Typ::String && reference.runtime == Typ::String
-            }),
-            _ => false,
-        };
         return match (lhs, rhs) {
             (Some(left), Some(right))
                 if left != right && !(string_view(left) && string_view(right)) =>
@@ -401,6 +421,20 @@ pub(crate) fn comparison_operand_mismatch(
     }
     if !matches!(op, "<" | "<=" | ">" | ">=") {
         return None;
+    }
+    // A scalar view and its referent share storage, but Rust ordering does
+    // not implicitly dereference either operand.
+    if let (Some(left), Some(right)) = (lhs, rhs)
+        && !lhs_diverges
+        && !rhs_diverges
+        && rust_references::view_read_type(left).is_some()
+            != rust_references::view_read_type(right).is_some()
+    {
+        return Some(ComparisonOperandMismatch {
+            side: None,
+            expected: left.clone(),
+            actual: right.clone(),
+        });
     }
     let expected = if lhs == Some(&Typ::Float) || rhs == Some(&Typ::Float) {
         Typ::Float
@@ -505,10 +539,16 @@ pub(crate) fn conditional_type(
         return then_type;
     }
     let (then_type, else_type) = (then_type?, else_type?);
-    if rust_references::has_reference_proof(&then_type)
-        || rust_references::has_reference_proof(&else_type)
+    if rust_references::preserves_view_identity(&then_type)
+        || rust_references::preserves_view_identity(&else_type)
     {
         return rust_references::same_source_type(&then_type, &else_type).then_some(then_type);
+    }
+    // A subsequent Rust operation such as to_le_bytes needs the source width.
+    if then_type == else_type
+        && matches!(&then_type, Typ::Named(name) if rust_integer_type_name(name).is_some())
+    {
+        return Some(then_type);
     }
     if then_type.canonical() == else_type.canonical() {
         return Some(then_type.canonical());
@@ -546,7 +586,9 @@ pub(crate) fn match_value_type(
     Some(
         result
             .map(|(_, typ)| {
-                if rust_references::has_reference_proof(&typ) {
+                if rust_references::preserves_view_identity(&typ)
+                    || matches!(&typ, Typ::Named(name) if rust_integer_type_name(name).is_some())
+                {
                     typ
                 } else {
                     typ.canonical()

@@ -78,7 +78,8 @@ pub(super) fn language_level(resolved: ResolvedBuildParser) -> LanguageLevel {
             label: "icore v1 declarations".to_string(),
         },
         ResolvedBuildParser::CoreIr(
-            ParserId::Rust
+            ParserId::Inx
+            | ParserId::Rust
             | ParserId::Blood
             | ParserId::Go
             | ParserId::V

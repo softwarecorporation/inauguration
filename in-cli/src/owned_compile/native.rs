@@ -2,7 +2,7 @@ use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
 use crate::native_backend;
 use crate::native_emit::lower::LoweringDegradation;
 use crate::native_emit::{self, NativeLinkage, antidecomp};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -23,6 +23,17 @@ pub struct NativeCompileResult {
     pub degradations: Vec<LoweringDegradation>,
 }
 
+pub(super) fn check_callable_proofs(module: &UnifiedModule) -> Result<(), String> {
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&module.decls);
+    if let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) {
+        return Err(format!(
+            "unsupported Rust associated type in native callable `{name}`: {}",
+            proof.message()
+        ));
+    }
+    Ok(())
+}
+
 pub fn compile_native(
     module: &UnifiedModule,
     module_id: &str,
@@ -41,13 +52,7 @@ pub fn compile_native(
         NativeLinkage::StaticLib => module.clone(),
         _ => native_entry_module(module, entry),
     };
-    let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&native_module.decls);
-    if let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) {
-        return Err(format!(
-            "unsupported Rust associated type in native callable `{name}`: {}",
-            proof.message()
-        ));
-    }
+    check_callable_proofs(&native_module)?;
     let eval_exit = (request.linkage == NativeLinkage::Executable)
         .then(|| native_entry_exit_code(&native_module, entry))
         .flatten();
@@ -56,6 +61,34 @@ pub fn compile_native(
         .as_ref()
         .ok_or_else(|| "native compile requires --out executable path".to_string())?;
     if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && request.linkage == NativeLinkage::Executable
+            && request
+                .target_triple
+                .as_deref()
+                .is_none_or(|triple| triple == native_emit::lower::TARGET_TRIPLE)
+        {
+            let outcome = native_emit::lower::compile_native_artifact_with_options(
+                &native_module,
+                module_id,
+                entry,
+                request.linkage,
+                out_path,
+                true,
+            )?;
+            set_native_artifact_permissions(out_path, request.linkage)?;
+            return Ok(NativeCompileResult {
+                artifact_path: out_path.display().to_string(),
+                eval_exit_code: eval_exit,
+                eval_result: None,
+                abi_path: None,
+                backend_level: "owned-native-subset-aarch64".into(),
+                runtime_level: "darwin-syscall-result-channel".into(),
+                reason_code: "native-aarch64-darwin-result-channel".into(),
+                reason: "Darwin executable emits its typed entry result on descriptor 3".into(),
+                degradations: outcome.degradations,
+            });
+        }
         if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || request.linkage != NativeLinkage::Executable
             || request
@@ -63,7 +96,9 @@ pub fn compile_native(
                 .as_deref()
                 .is_some_and(|triple| triple != "x86_64-unknown-linux-gnu")
         {
-            return Err("result channel requires a Linux x86-64 executable".into());
+            return Err(
+                "result channel requires a host Linux x86-64 or macOS arm64 executable".into(),
+            );
         }
         let bytes =
             native_emit::elf::lower_x86_executable_with_result_channel(&native_module, entry)?;
@@ -202,14 +237,24 @@ pub fn compile_native(
         out_path,
     )?;
     set_native_artifact_permissions(out_path, request.linkage)?;
-    let status = native_backend::native_backend_status();
+    let status = if request.linkage.host_uses_x86_64_elf() {
+        native_emit::object::X86_64_LINUX_EXECUTABLE
+    } else {
+        let host = native_backend::native_backend_status();
+        native_emit::object::NativeArtifactStatus {
+            backend_level: "owned-native-subset",
+            runtime_level: "inrt-native",
+            reason_code: host.reason_code,
+            reason: host.reason,
+        }
+    };
     Ok(NativeCompileResult {
         artifact_path: out_path.display().to_string(),
         eval_exit_code: eval_exit,
         eval_result: None,
         abi_path: outcome.abi_path.map(|path| path.display().to_string()),
-        backend_level: "owned-native-subset".to_string(),
-        runtime_level: "inrt-native".to_string(),
+        backend_level: status.backend_level.to_string(),
+        runtime_level: status.runtime_level.to_string(),
         reason_code: status.reason_code.to_string(),
         reason: status.reason.to_string(),
         degradations: outcome.degradations,
@@ -260,14 +305,10 @@ fn normalize_name(name: &str) -> String {
     name.chars().filter(|&c| c != ' ').collect()
 }
 
-fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
+fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Call { callee, args, .. } => {
-            if let Expr::Ident(name) = callee.as_ref() {
-                out.insert(normalize_name(name));
-            } else {
-                collect_expr_calls(callee, out);
-            }
+            collect_expr_calls(callee, out);
             for arg in args {
                 collect_expr_calls(arg, out);
             }
@@ -320,7 +361,7 @@ fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
         Expr::Ident(name) => {
             // Also track function names used as values (address references)
             // The caller will filter these against module function names.
-            out.insert(normalize_name(name));
+            out.push(normalize_name(name));
         }
         Expr::UnitLit
         | Expr::IntLit(_)
@@ -330,7 +371,7 @@ fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-fn collect_stmt_calls(stmts: &[Stmt], out: &mut HashSet<String>) {
+fn collect_stmt_calls(stmts: &[Stmt], out: &mut Vec<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::Declare(_, _) => {}
@@ -401,39 +442,43 @@ pub fn native_entry_module(module: &UnifiedModule, entry: &str) -> UnifiedModule
     } else {
         module
     };
-    let mut reachable = HashSet::from([entry.to_string()]);
-    loop {
-        let mut next = reachable.clone();
-        for decl in &module.decls {
-            let Decl::Function { name, body, .. } = decl else {
-                continue;
-            };
-            if reachable.contains(name)
-                || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
-            {
-                collect_stmt_calls(body, &mut next);
+    // Keep all bodies for a name: duplicate declarations must still reach
+    // their callees and reach the verifier. Removing them breaks cycles.
+    let mut unvisited: HashMap<&str, Vec<&[Stmt]>> = HashMap::new();
+    for decl in &module.decls {
+        if let Decl::Function { name, body, .. } = decl {
+            unvisited.entry(name).or_default().push(body);
+        }
+    }
+    let mut pending = vec![entry.to_owned()];
+    while let Some(call) = pending.pop() {
+        // A fully qualified reference also selects every declared :: suffix.
+        let suffixes = call
+            .match_indices(':')
+            .filter_map(|(at, _)| call[at..].strip_prefix("::"));
+        for candidate in std::iter::once(call.as_str()).chain(suffixes) {
+            if let Some(bodies) = unvisited.remove(candidate) {
+                for body in bodies {
+                    collect_stmt_calls(body, &mut pending);
+                }
             }
         }
-        if next.len() == reachable.len() {
-            break;
-        }
-        reachable = next;
     }
-    let mut retained = module.clone();
-    retained.decls = module
+    let mut decls = module
         .decls
         .iter()
         .filter(|decl| match decl {
-            Decl::Function { name, .. } => {
-                reachable.contains(name)
-                    || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
-            }
+            Decl::Function { name, .. } => !unvisited.contains_key(name.as_str()),
             _ => true,
         })
         .cloned()
         .collect();
-    crate::core_opt::remove_unused_constants(&mut retained.decls);
-    retained
+    crate::core_opt::remove_unused_constants(&mut decls);
+    UnifiedModule {
+        identity: module.identity.clone(),
+        regions: module.regions.clone(),
+        decls,
+    }
 }
 
 pub fn emit_macos_app_bundle(
@@ -510,6 +555,32 @@ pub fn set_native_artifact_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_entry_keeps_qualified_addresses_and_all_matching_bodies_in_source_order() {
+        let function = |name: &str, address: &str| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Ident(address.into())))],
+            type_params: vec![],
+        };
+        let module = UnifiedModule::new(vec![
+            function("load", "main"),
+            function("main", "pkg :: io :: load"),
+            function("other::load", "unused"),
+            function("pkg::io::load", "main"),
+            function("io::load", "first"),
+            function("io::load", "second"),
+            function("first", "main"),
+            function("unused", "unused"),
+            function("second", "load"),
+        ]);
+        let mut expected = module.clone();
+        expected.decls.remove(7);
+        expected.decls.remove(2);
+        assert_eq!(native_entry_module(&module, "main"), expected);
+    }
 
     #[test]
     fn native_exit_metadata_does_not_execute_nonconstant_entries() {

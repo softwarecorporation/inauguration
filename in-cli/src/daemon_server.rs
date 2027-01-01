@@ -156,6 +156,41 @@ fn target_from_cli(s: Option<&str>) -> CompileTarget {
 
 fn handle_eval(code: &str, parser: Option<&str>, _verbose: bool) -> DaemonResponse {
     let start = Instant::now();
+    let source_parser = match parser
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        None => crate::parser_registry::ParserId::In,
+        Some(name) => match crate::parser_registry::parser_id_from_cli_token(name) {
+            Some(crate::parser_registry::ParserId::Inx) => {
+                return DaemonResponse {
+                    success: false,
+                    result: None,
+                    eval_result: None,
+                    execution_started: Some(false),
+                    report_json: None,
+                    output: None,
+                    output_bytes: None,
+                    error: Some("mixed syntax requires a .inx file".into()),
+                    timing_us: None,
+                };
+            }
+            Some(parser) => parser,
+            None => {
+                return DaemonResponse {
+                    success: false,
+                    result: None,
+                    eval_result: None,
+                    execution_started: Some(false),
+                    report_json: None,
+                    output: None,
+                    output_bytes: None,
+                    error: Some(format!("unsupported eval parser `{name}`")),
+                    timing_us: None,
+                };
+            }
+        },
+    };
     let dir = match create_eval_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -172,31 +207,7 @@ fn handle_eval(code: &str, parser: Option<&str>, _verbose: bool) -> DaemonRespon
             };
         }
     };
-    let source_parser = match parser {
-        None | Some("auto") => crate::parser_registry::ParserId::In,
-        Some(name) => match crate::parser_registry::parser_id_from_cli_token(name) {
-            Some(parser) => parser,
-            None => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return DaemonResponse {
-                    success: false,
-                    result: None,
-                    eval_result: None,
-                    execution_started: Some(false),
-                    report_json: None,
-                    output: None,
-                    output_bytes: None,
-                    error: Some(format!("unsupported eval parser `{name}`")),
-                    timing_us: None,
-                };
-            }
-        },
-    };
-    let parser_id = match source_parser {
-        crate::parser_registry::ParserId::In => ParserCli::In,
-        crate::parser_registry::ParserId::Icore => ParserCli::Icore,
-        _ => ParserCli::Auto,
-    };
+    let parser_id = ParserCli::Force(source_parser);
     let ext = source_parser.default_extension();
     let path = dir.join(format!("eval.{ext}"));
     if let Err(e) = std::fs::write(&path, code) {
@@ -904,5 +915,63 @@ mod eval_output_tests {
             response.execution_started
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn daemon_eval_rejects_inline_inx_and_enforces_explicit_parser() {
+        let mixed =
+            "rust { fn twice(x: i64) -> i64 { x * 2 } }\nfn main() -> Int { return twice(21); }\n";
+        for token in ["inx", "INX", " inx "] {
+            let response = handle_eval(mixed, Some(token), false);
+            assert!(!response.success, "{token}: {response:?}");
+            assert_eq!(response.execution_started, Some(false), "{token}");
+            assert_eq!(response.eval_result, None, "{token}");
+            assert!(
+                response
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("requires a .inx file")),
+                "{token}: {:?}",
+                response.error
+            );
+        }
+        // Shebang parser directives must not hijack an explicit eval parser.
+        let only_in = "@pure\nfn main() -> Int { return 42; }\n";
+        let forced_rust = handle_eval(&format!("#!in parser=in\n{only_in}"), Some("rust"), false);
+        assert!(!forced_rust.success, "{forced_rust:?}");
+        assert_eq!(forced_rust.execution_started, Some(false));
+        assert_eq!(forced_rust.eval_result, None);
+        assert!(
+            forced_rust
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("rust parse failed")),
+            "{forced_rust:?}"
+        );
+
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        for (code, parser) in [
+            (only_in, "in"),
+            ("#!in parser=in\nfn main() -> i64 { 42 }\n", "rust"),
+        ] {
+            let response = handle_eval(code, Some(parser), false);
+            assert!(response.success, "{response:?}");
+            assert_eq!(response.execution_started, Some(true));
+            assert_eq!(
+                response.eval_result,
+                Some(crate::owned_compile::EvalValue::Int(42))
+            );
+        }
+
+        let shebang_inx = format!("#!in parser=inx\n{mixed}");
+        for parser in [None, Some("in"), Some("rust")] {
+            let response = handle_eval(&shebang_inx, parser, false);
+            assert!(!response.success, "{parser:?}: {response:?}");
+            assert_eq!(response.execution_started, Some(false), "{parser:?}");
+            assert_eq!(response.eval_result, None, "{parser:?}");
+        }
     }
 }

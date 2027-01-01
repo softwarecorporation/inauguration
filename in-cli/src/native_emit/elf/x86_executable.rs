@@ -38,10 +38,16 @@ fn lower_executable(
             },
             _ => None,
         })
-        .ok_or(if result_channel {
-            "native ELF result channel requires a no-argument Int, Bool, Void, Float or String entry"
-        } else {
-            "native ELF requires a no-argument Int, Bool, Void or String entry"
+        .ok_or_else(|| {
+            if !module.decls.iter().any(|decl| {
+                matches!(decl, Decl::Function { name, body, .. } if name == entry && !body.is_empty())
+            }) {
+                format!("native ELF: missing entry function `{entry}`")
+            } else if result_channel {
+                "native ELF result channel requires a no-argument Int, Bool, Void, Float or String entry".into()
+            } else {
+                "native ELF requires a no-argument Int, Bool, Void or String entry".into()
+            }
         })?;
     let returns_status = matches!(result_tag, 1 | 2);
     struct WidthGuard(bool);
@@ -60,10 +66,17 @@ fn lower_executable(
     for symbol in &lowered.externs {
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
+            "@rt_in_vec_reserve" => linux_vec_reserve(),
+            "@rt_in_vec_push" => linux_vec_append(false),
+            "@rt_in_vec_extend" => linux_vec_append(true),
+            "@rt_in_vec_join" => linux_vec_join(),
             crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
-            "@rt_in_str_contains" => linux_str_contains(),
+            "@rt_in_str_contains" => linux_str_match(StringMatch::Contains),
+            "@rt_in_str_starts_with" => linux_str_match(StringMatch::Prefix),
+            "@rt_in_str_ends_with" => linux_str_match(StringMatch::Suffix),
             "@rt_in_print" => linux_print(),
             "@rt_in_print_int" => linux_print_int(),
+            "@rt_in_int_to_string" => linux_int_to_string(),
             // SysV memcpy returns its original destination and clears DF.
             "memcpy" => vec![0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xfc, 0xf3, 0xa4, 0xc3],
             "abort" => vec![
@@ -238,6 +251,202 @@ fn linux_malloc() -> Vec<u8> {
     code
 }
 
+/// Same word layout and capacity limit as jit_runtime::reserve_array. The
+/// anonymous mapping starts zeroed, including the length at offset zero.
+fn linux_vec_reserve() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter, RAX, RDI, RSI};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::load_i64(RDI, 1 << 59));
+    e.emit_insns(&x::cmp_rr(RSI, RDI));
+    let too_large = e.len();
+    e.emit_insns(&x::jcc_near(3, 0));
+    e.emit_insns(&x::mov_rr(RDI, RSI));
+    e.emit_insns(&x::shl_reg_imm(RDI, 3));
+    e.emit_insns(&x::add_rmi8(RDI, 16));
+    e.emit_insns(&x::push_r(RSI));
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::pop_r(RSI));
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    let failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_m_r(RAX, 8, RSI));
+    e.emit_insns(&[0xc3]);
+    for site in [too_large, failed] {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::zero_reg(RAX));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
+/// RSI is the destination header and RDX is a word or a source header.
+/// Compute the capacity repeated pushes would reach, then copy at most once.
+fn linux_vec_append(extend: bool) -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter, R8, R9, RAX, RCX, RDI, RDX, RSI};
+    let mut e = CodeEmitter::new();
+    let mut failures = Vec::new();
+    let mut fail_if = |e: &mut CodeEmitter, cond| {
+        failures.push(e.len());
+        e.emit_insns(&x::jcc_near(cond, 0));
+    };
+    e.emit_insns(&x::test_rr(RSI, RSI));
+    fail_if(&mut e, 4);
+    e.emit_insns(&x::mov_r_m(R8, RSI, 0));
+    e.emit_insns(&x::mov_r_m(R9, RSI, 8));
+    e.emit_insns(&x::cmp_rr(R8, R9));
+    fail_if(&mut e, 7); // length above capacity
+    if extend {
+        e.emit_insns(&x::test_rr(RDX, RDX));
+        fail_if(&mut e, 4);
+        e.emit_insns(&x::mov_r_m(RCX, RDX, 0));
+        e.emit_insns(&x::mov_r_m(RDI, RDX, 8));
+        e.emit_insns(&x::cmp_rr(RCX, RDI));
+        fail_if(&mut e, 7);
+        e.emit_insns(&x::add_rr(R8, RCX));
+    } else {
+        e.emit_insns(&x::add_rmi8(R8, 1));
+    }
+    fail_if(&mut e, 2); // length addition carried
+    e.emit_insns(&x::load_i64(RDI, 1 << 59));
+    e.emit_insns(&x::cmp_rr(R8, RDI));
+    fail_if(&mut e, 3);
+    e.emit_insns(&x::mov_rr(RAX, RSI));
+    e.emit_insns(&x::cmp_rr(R8, R9));
+    let fits = e.len();
+    e.emit_insns(&x::jcc_near(6, 0));
+    e.emit_insns(&x::cmp_rmi8(R9, 2));
+    let large = e.len();
+    e.emit_insns(&x::jcc_near(3, 0));
+    e.emit_insns(&x::load_i64(R9, 2));
+    e.patch_u32(large + 2, e.len() - large - 6);
+    let grow = e.len();
+    e.emit_insns(&x::add_rr(R9, R9));
+    e.emit_insns(&x::cmp_rr(R9, R8));
+    e.emit_insns(&x::jcc_near(2, grow as i32 - e.len() as i32 - 6));
+    for reg in [RSI, RDX, R8] {
+        e.emit_insns(&x::push_r(reg));
+    }
+    e.emit_insns(&x::mov_rr(RSI, R9));
+    let reserve = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    for reg in [R8, RDX, RSI] {
+        e.emit_insns(&x::pop_r(reg));
+    }
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    fail_if(&mut e, 4);
+    e.emit_insns(&x::mov_r_m(RCX, RSI, 0));
+    e.emit_insns(&x::mov_m_r(RAX, 0, RCX));
+    e.emit_insns(&x::add_rmi8(RSI, 16));
+    e.emit_insns(&x::mov_rr(RDI, RAX));
+    e.emit_insns(&x::add_rmi8(RDI, 16));
+    e.emit_insns(&[0xfc, 0xf3, 0x48, 0xa5]); // cld; rep movsq
+    e.patch_u32(fits + 2, e.len() - fits - 6);
+    e.emit_insns(&x::mov_r_m(RDI, RAX, 0));
+    e.emit_insns(&x::shl_reg_imm(RDI, 3));
+    e.emit_insns(&x::add_rr(RDI, RAX));
+    if extend {
+        e.emit_insns(&x::mov_r_m(RCX, RDX, 0));
+        e.emit_insns(&x::mov_rr(RSI, RDX));
+        e.emit_insns(&x::add_rmi8(RSI, 16));
+        e.emit_insns(&x::add_rmi8(RDI, 16));
+        e.emit_insns(&[0xfc, 0xf3, 0x48, 0xa5]);
+    } else {
+        e.emit_insns(&x::mov_m_r(RDI, 16, RDX));
+    }
+    e.emit_insns(&x::mov_m_r(RAX, 0, R8));
+    e.emit_insns(&[0xc3]);
+    for site in failures {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::zero_reg(RAX));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(reserve + 1, e.len() - reserve - 5);
+    e.emit_insns(&linux_vec_reserve());
+    e.bytes
+}
+
+/// SysV in_vec_join(slots, count, separator). Size first, then copy into one mapping.
+fn linux_vec_join() -> Vec<u8> {
+    use crate::native_emit::x86_64::{
+        self as x, CodeEmitter, R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI,
+    };
+    let mut e = CodeEmitter::new();
+    let mut failures = Vec::new();
+    // Save all three arguments across mmap, aligning the stack for the call.
+    for reg in [RDI, RSI, RDX] {
+        e.emit_insns(&x::push_r(reg));
+    }
+    e.emit_insns(&x::mov_rr(R8, RDI));
+    e.emit_insns(&x::mov_rr(R9, RSI));
+    e.emit_insns(&x::mov_rr(R10, RDX));
+    e.emit_insns(&x::load_i64(RDI, 8)); // include the header in checked additions
+    let pass = |e: &mut CodeEmitter, failures: &mut Vec<u32>, copy: bool| {
+        e.emit_insns(&x::test_rr(R9, R9));
+        let empty = e.len();
+        e.emit_insns(&x::jcc_near(4, 0));
+        let mut append = |e: &mut CodeEmitter| {
+            let absent = emit_instring(e, RSI);
+            if copy {
+                e.emit_insns(&x::mov_rr(RCX, RDX));
+                e.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+            } else {
+                e.emit_insns(&x::add_rr(RDI, RDX));
+                failures.push(e.len());
+                e.emit_insns(&x::jcc_near(2, 0)); // carry
+            }
+            for site in absent {
+                e.patch_u32(site + 2, e.len() - site - 6);
+            }
+        };
+        let next = e.len();
+        e.emit_insns(&x::mov_r_m(RSI, R8, 0));
+        e.emit_insns(&x::add_rmi8(R8, 8));
+        append(e);
+        e.emit_insns(&x::sub_rmi8(R9, 1));
+        let last = e.len();
+        e.emit_insns(&x::jcc_near(4, 0));
+        e.emit_insns(&x::mov_rr(RSI, R10));
+        append(e);
+        e.emit_insns(&x::jmp_rel32(next as i32 - e.len() as i32 - 5));
+        for site in [empty, last] {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+    };
+    pass(&mut e, &mut failures, false);
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    failures.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_rr(R11, RAX));
+    e.emit_insns(&x::mov_rr(RDI, RAX));
+    e.emit_insns(&x::add_rmi8(RDI, 8));
+    for reg in [R10, R9, R8] {
+        e.emit_insns(&x::pop_r(reg));
+    }
+    pass(&mut e, &mut failures, true);
+    e.emit_insns(&x::sub_rr(RDI, R11));
+    e.emit_insns(&x::sub_rmi8(RDI, 8));
+    e.emit_insns(&x::mov_m_r(R11, 0, RDI));
+    e.emit_insns(&x::mov_rr(RAX, R11));
+    e.emit_insns(&[0xc3]);
+    for site in failures {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::load_i64(
+        RDI,
+        i64::from(crate::inrt::INRT_TRAP_EXIT_CODE),
+    ));
+    e.emit_insns(&x::load_i64(RAX, 231)); // exit_group
+    e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
 fn linux_str_concat() -> Vec<u8> {
     use crate::native_emit::x86_64::{self as x, CodeEmitter};
     let mut e = CodeEmitter::new();
@@ -335,8 +544,11 @@ pub(crate) fn linux_runtime_builtin(wrapper: &str) -> Option<&'static str> {
     match wrapper {
         "in_str_concat" => Some("@rt_in_str_concat"),
         "in_str_contains" => Some("@rt_in_str_contains"),
+        "in_str_starts_with" => Some("@rt_in_str_starts_with"),
+        "in_str_ends_with" => Some("@rt_in_str_ends_with"),
         "in_print" => Some("@rt_in_print"),
         "in_print_int" => Some("@rt_in_print_int"),
+        "in_int_to_string" => Some("@rt_in_int_to_string"),
         _ => None,
     }
 }
@@ -582,12 +794,11 @@ fn emit_print_payload(e: &mut crate::native_emit::x86_64::CodeEmitter) -> (Vec<u
     (silent, emit_utf8_check(e))
 }
 
-/// `print-int` takes the signed integer in RDI and writes its decimal form to
-/// stdout, as the JIT's `in_print_int` wrapper does. The magnitude is divided
-/// as an unsigned value, which also gets `i64::MIN` right.
-fn linux_print_int() -> Vec<u8> {
-    use crate::native_emit::x86_64::{self as x, CodeEmitter};
-    let mut e = CodeEmitter::new();
+/// Format signed RDI into 32 bytes of stack space the caller must release.
+/// RSI points to the digits (including any sign), RDX holds the byte length.
+/// Unsigned division also handles the magnitude of `i64::MIN`.
+fn emit_decimal(e: &mut crate::native_emit::x86_64::CodeEmitter) {
+    use crate::native_emit::x86_64 as x;
     e.emit_insns(&x::sub_rsp_i8(32));
     e.emit_insns(&x::lea_rsp_disp(x::RSI, 32)); // one past the last digit
     e.emit_insns(&x::mov_rr(8, x::RDI)); // keep the sign
@@ -614,6 +825,45 @@ fn linux_print_int() -> Vec<u8> {
     e.patch_u32(positive + 2, e.len() - positive - 6);
     e.emit_insns(&x::lea_rsp_disp(x::RDX, 32));
     e.emit_insns(&x::sub_rr(x::RDX, x::RSI));
+}
+
+fn linux_int_to_string() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::push_r(x::RDI)); // preserve input and align for malloc
+    e.emit_insns(&x::load_i64(x::RDI, 8 + 20)); // header and up to 20 signed bytes
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::pop_r(x::RDI));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_rr(x::R9, x::RAX));
+    emit_decimal(&mut e);
+    e.emit_insns(&x::mov_rr(x::RAX, x::R9));
+    e.emit_insns(&x::mov_m_r(x::RAX, 0, x::RDX));
+    e.emit_insns(&x::mov_rr(x::RDI, x::RAX));
+    e.emit_insns(&x::add_rmi8(x::RDI, 8));
+    e.emit_insns(&x::mov_rr(x::RCX, x::RDX));
+    e.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+    e.emit_insns(&x::add_rmi8(x::RSP, 32));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(failed + 2, e.len() - failed - 6);
+    e.emit_insns(&x::load_i64(
+        x::RDI,
+        i64::from(crate::inrt::INRT_TRAP_EXIT_CODE),
+    ));
+    e.emit_insns(&x::load_i64(x::RAX, 231)); // exit_group
+    e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
+fn linux_print_int() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    emit_decimal(&mut e);
     e.emit_insns(&x::load_i64(x::RDI, 1)); // stdout
     e.emit_insns(&linux_write_all());
     e.emit_insns(&x::add_rmi8(x::RSP, 32));
@@ -622,11 +872,15 @@ fn linux_print_int() -> Vec<u8> {
     e.bytes
 }
 
-/// `str-contains(haystack, needle)` keeps the contract of the JIT's
-/// `in_str_contains`: an absent argument, or invalid UTF-8 in either string,
-/// is never a match. The search compares bytes, which for valid UTF-8 is the
-/// same as comparing characters.
-fn linux_str_contains() -> Vec<u8> {
+enum StringMatch {
+    Contains,
+    Prefix,
+    Suffix,
+}
+
+/// As in the JIT wrappers, reject absent arguments and invalid UTF-8 even
+/// outside the matching window. Valid UTF-8 can then be compared bytewise.
+fn linux_str_match(kind: StringMatch) -> Vec<u8> {
     use crate::native_emit::x86_64::{self as x, CodeEmitter};
     let mut e = CodeEmitter::new();
     let mut absent = Vec::new();
@@ -660,14 +914,21 @@ fn linux_str_contains() -> Vec<u8> {
     // R8 is the start of the window, R9 the start of the last one that fits,
     // RCX the start of the needle and R11 its end.
     e.emit_insns(&x::mov_r_m(8, x::RSP, 24));
-    e.emit_insns(&x::mov_rr(9, 8));
-    e.emit_insns(&x::add_rr(9, x::RAX));
-    e.emit_insns(&x::sub_rr(9, x::RDX));
+    if !matches!(kind, StringMatch::Prefix) {
+        e.emit_insns(&x::mov_rr(9, 8));
+        e.emit_insns(&x::add_rr(9, x::RAX));
+        e.emit_insns(&x::sub_rr(9, x::RDX));
+    }
     e.emit_insns(&x::mov_rr(x::RCX, x::RSI));
     e.emit_insns(&x::mov_rr(11, x::RSI));
     e.emit_insns(&x::add_rr(11, x::RDX));
     let outer = e.len();
-    e.emit_insns(&x::mov_rr(x::RSI, 8));
+    let window = if matches!(kind, StringMatch::Suffix) {
+        9
+    } else {
+        8
+    };
+    e.emit_insns(&x::mov_rr(x::RSI, window));
     e.emit_insns(&x::mov_rr(x::RDI, x::RCX));
     let inner = e.len();
     e.emit_insns(&x::cmp_rr(x::RDI, 11));
@@ -681,12 +942,16 @@ fn linux_str_contains() -> Vec<u8> {
     e.emit_insns(&x::add_rmi8(x::RSI, 1));
     e.emit_insns(&x::add_rmi8(x::RDI, 1));
     e.emit_insns(&x::jmp_rel32(inner as i32 - e.len() as i32 - 5));
-    e.patch_u32(differs + 2, e.len() - differs - 6);
-    e.emit_insns(&x::cmp_rr(8, 9));
-    absent.push(e.len());
-    e.emit_insns(&x::jcc_near(3, 0)); // no window is left
-    e.emit_insns(&x::add_rmi8(8, 1));
-    e.emit_insns(&x::jmp_rel32(outer as i32 - e.len() as i32 - 5));
+    if matches!(kind, StringMatch::Contains) {
+        e.patch_u32(differs + 2, e.len() - differs - 6);
+        e.emit_insns(&x::cmp_rr(8, 9));
+        absent.push(e.len());
+        e.emit_insns(&x::jcc_near(3, 0)); // no window is left
+        e.emit_insns(&x::add_rmi8(8, 1));
+        e.emit_insns(&x::jmp_rel32(outer as i32 - e.len() as i32 - 5));
+    } else {
+        absent.push(differs);
+    }
     let present = e.len();
     e.emit_insns(&x::load_i64(x::RAX, 1));
     let done = e.len();
@@ -871,17 +1136,32 @@ mod tests {
     }
 
     #[test]
-    fn str_contains_agrees_with_the_jit_wrapper() {
-        let native = unsafe { routine(&linux_str_contains()) };
+    fn string_matches_agree_with_the_jit_wrappers() {
+        use crate::native_stdlib::{in_str_contains, in_str_ends_with, in_str_starts_with};
+        type Wrapper = unsafe extern "C" fn(*const u8, *const u8) -> i64;
+        let predicates = [
+            (StringMatch::Contains, in_str_contains as Wrapper),
+            (StringMatch::Prefix, in_str_starts_with),
+            (StringMatch::Suffix, in_str_ends_with),
+        ]
+        .map(|(kind, wrapper)| (unsafe { routine(&linux_str_match(kind)) }, wrapper));
         for (haystack, needle) in [
             (Some(&b"hello world"[..]), Some(&b"world"[..])),
+            (Some(&b"hello world"[..]), Some(&b"hello"[..])),
+            (Some(&b"equal"[..]), Some(&b"equal"[..])),
             (Some(&b"hello world"[..]), Some(&b""[..])),
             (Some(&b""[..]), Some(&b""[..])),
             (Some(&b"abc"[..]), Some(&b"abcd"[..])),
             (Some(&b"abcabc"[..]), Some(&b"abc"[..])),
             (Some(&b"abcabc"[..]), Some(&b"cabc"[..])),
             (Some("λ雪花".as_bytes()), Some("雪".as_bytes())),
+            (Some("λ雪花".as_bytes()), Some("λ雪".as_bytes())),
+            (Some("λ雪花".as_bytes()), Some("雪花".as_bytes())),
             (Some(&b"a\0b"[..]), Some(&b"\0"[..])),
+            (Some(&b"a\0b"[..]), Some(&b"\0b"[..])),
+            (Some(&b"a\0b"[..]), Some(&b"a\0c"[..])),
+            (Some(&b"ab\xFF"[..]), Some(&b"ab"[..])),
+            (Some(&b"\xFF"[..]), Some(&b""[..])),
             (Some(&b"\xFFab"[..]), Some(&b"ab"[..])),
             (Some(&b"ab"[..]), Some(&b"a\xFF"[..])),
             (Some(&b""[..]), None),
@@ -890,21 +1170,65 @@ mod tests {
         ] {
             let (haystack_words, haystack) = haystack.map(instring).unzip();
             let (needle_words, needle) = needle.map(instring).unzip();
-            let (haystack, needle) = (haystack.unwrap_or(0), needle.unwrap_or(0));
-            let actual = unsafe {
-                let contains: unsafe extern "C" fn(usize, usize) -> u8 =
-                    std::mem::transmute(native);
-                contains(haystack, needle)
-            };
-            let expected = unsafe {
-                crate::native_stdlib::in_str_contains(haystack as *const u8, needle as *const u8)
-            };
-            assert_eq!(
-                i64::from(actual),
-                expected,
-                "{haystack:02x?} in {needle:02x?}"
-            );
+            let haystack = haystack.unwrap_or(0) as *const u8;
+            let needle = needle.unwrap_or(0) as *const u8;
+            for (index, (native, wrapper)) in predicates.into_iter().enumerate() {
+                let predicate: Wrapper = unsafe { std::mem::transmute(native) };
+                assert_eq!(
+                    unsafe { predicate(haystack, needle) },
+                    unsafe { wrapper(haystack, needle) },
+                    "predicate {index}: {haystack_words:?}, {needle_words:?}"
+                );
+            }
             drop((haystack_words, needle_words));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_slice_join_matches_the_jit_wrapper() {
+        let join: unsafe extern "C" fn(*const *const u8, usize, *const u8) -> *const u8 =
+            unsafe { std::mem::transmute(routine(&linux_vec_join())) };
+        let strings = ["aπ\0", "", "z"].map(|s| instring(s.as_bytes()));
+        let slots = strings.each_ref().map(|(_, ptr)| *ptr as *const u8);
+        for separator in ["", "::", "雪\0"] {
+            let (_words, sep) = instring(separator.as_bytes());
+            for count in 0..=slots.len() {
+                let expected = unsafe {
+                    crate::native_stdlib::in_vec_join(slots.as_ptr(), count, sep as *const u8)
+                };
+                let actual = unsafe { join(slots.as_ptr(), count, sep as *const u8) };
+                assert!(!actual.is_null());
+                unsafe {
+                    let size = expected.cast::<u64>().read() as usize + 8;
+                    assert_eq!(actual.cast::<u64>().read(), expected.cast::<u64>().read());
+                    assert_eq!(
+                        std::slice::from_raw_parts(actual, size),
+                        std::slice::from_raw_parts(expected, size),
+                        "{separator:?} {count}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn int_to_string_agrees_with_the_jit_wrapper() {
+        let format: unsafe extern "C" fn(i64) -> *const u8 =
+            unsafe { std::mem::transmute(routine(&linux_int_to_string())) };
+        for value in [i64::MIN, -10, -1, 0, 9, 10, i64::MAX] {
+            let actual = unsafe { format(value) };
+            let expected = unsafe { crate::native_stdlib::in_int_to_string(value) };
+            assert!(!actual.is_null());
+            unsafe {
+                let size = expected.cast::<u64>().read() as usize + 8;
+                assert_eq!(
+                    std::slice::from_raw_parts(actual, size),
+                    std::slice::from_raw_parts(expected, size),
+                    "{value}"
+                );
+            }
         }
     }
 

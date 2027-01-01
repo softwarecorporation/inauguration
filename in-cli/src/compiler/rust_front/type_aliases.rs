@@ -1,33 +1,45 @@
 //! Source-owned primitive alias proofs. Nominal layout/alias lowering stays with the frontend.
-use super::{imports, rust_integer_path};
+use super::{derive_macros, imports, rust_integer_path};
 use crate::core_ir::{Typ, type_proofs::ResolutionFailure};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod conversion_imports;
 mod declarations;
+pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
+pub(super) use source_signatures::copy_pattern;
 mod trait_statics;
-pub(super) fn validate_declarations(
+#[cfg(test)]
+fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
+    declarations::validate(file, catalog).unwrap()
+}
+
+pub(super) fn validate_source_declarations(
     file: &syn::File,
     catalog: Rc<Catalog>,
-) -> Vec<ResolutionFailure> {
+) -> Result<Vec<ResolutionFailure>, String> {
     declarations::validate(file, catalog)
 }
 
 struct SourceCfg {
-    features: HashSet<String>,
+    features: Option<HashSet<String>>,
     target: Option<HashSet<String>>,
+    role: crate::cargo_linker::CrateRoot,
+    try_from_prelude: bool,
 }
 thread_local! {
     static SOURCE_CFG: RefCell<Option<SourceCfg>> = const { RefCell::new(None) };
 }
 
 pub(super) fn with_cargo_cfg<R>(
-    features: &[String],
+    features: Option<&[String]>,
     target: Option<&[String]>,
+    role: crate::cargo_linker::CrateRoot,
+    edition: Option<&str>,
     parse: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<SourceCfg>);
@@ -38,8 +50,10 @@ pub(super) fn with_cargo_cfg<R>(
     }
     let _restore = Restore(SOURCE_CFG.with(|current| {
         current.replace(Some(SourceCfg {
-            features: features.iter().cloned().collect(),
+            features: features.map(|features| features.iter().cloned().collect()),
             target: target.map(|cfg| cfg.iter().cloned().collect()),
+            role,
+            try_from_prelude: matches!(edition, Some("2021" | "2024")),
         }))
     }));
     parse()
@@ -68,12 +82,12 @@ impl Presence {
         }
     }
 }
-fn meta_arguments(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
+pub(super) fn meta_arguments(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
     list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
         .ok()
         .map(|values| values.into_iter().collect())
 }
-fn cfg_predicate(meta: &syn::Meta) -> Presence {
+pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
     // The Rust frontend compiles ordinary source, not a test harness or rustdoc.
     // This is the source compilation mode, independent of this compiler's own
     // cfg(test), which is enabled when running its regression suite.
@@ -87,10 +101,16 @@ fn cfg_predicate(meta: &syn::Meta) -> Presence {
         && let syn::Expr::Lit(literal) = &value.value
         && let syn::Lit::Str(feature) = &literal.lit
     {
-        return SOURCE_CFG.with(|current| match current.borrow().as_ref() {
-            Some(cfg) if cfg.features.contains(&feature.value()) => Presence::Active,
-            Some(_) => Presence::Inactive,
-            None => Presence::Conditional,
+        return SOURCE_CFG.with(|current| {
+            match current
+                .borrow()
+                .as_ref()
+                .and_then(|cfg| cfg.features.as_ref())
+            {
+                Some(features) if features.contains(&feature.value()) => Presence::Active,
+                Some(_) => Presence::Inactive,
+                None => Presence::Conditional,
+            }
         });
     }
     if let Some(key) = meta.path().get_ident().map(ToString::to_string)
@@ -254,22 +274,35 @@ enum Binding {
     UnknownImport,
     Duplicate,
 }
+
+const PRELUDE_MACROS: [&str; 3] = ["assert", "format", "matches"];
+
 #[derive(Clone, Default)]
 struct Scope {
+    declaration_block: Option<usize>,
     aliases: Vec<syn::Ident>,
     input_owners: Vec<Typ>,
+    elided_output: bool,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
+    standard_externs: HashSet<String>,
     values: HashMap<String, Binding>,
-    enums: HashMap<String, Rc<syn::ItemEnum>>,
+    enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
     active_types: HashSet<String>,
     active_values: HashSet<String>,
     glob: bool,
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
+    shadowed_macros: HashSet<&'static str>,
+    unexpanded_items: bool,
+    unknown_trait_items: bool,
+    conversion_imports: Vec<String>,
+    non_traits: HashMap<String, Extent>,
+    conversion_members: HashSet<String>,
+    imports_try_from: bool,
 }
 impl Scope {
     fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -319,14 +352,37 @@ impl Scope {
             {
                 scope.aliases.push(alias.ident.clone());
             }
-            if presence == Presence::Active
-                && let syn::Item::Enum(item) = item
-            {
-                scope
-                    .enums
-                    .insert(item.ident.to_string(), Rc::new(item.clone()));
+            let may_import = |attrs: &[syn::Attribute]| {
+                attrs.iter().any(|attr| {
+                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
+                })
+            };
+            match item {
+                syn::Item::Macro(syn::ItemMacro {
+                    ident: Some(id),
+                    mac,
+                    ..
+                }) if mac.path.is_ident("macro_rules") => {
+                    use syn::ext::IdentExt;
+                    let id = id.unraw();
+                    scope
+                        .shadowed_macros
+                        .extend(PRELUDE_MACROS.into_iter().filter(|name| id == *name));
+                }
+                syn::Item::Macro(_) => scope.shadowed_macros.extend(PRELUDE_MACROS),
+                syn::Item::Mod(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                syn::Item::ExternCrate(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                _ => {}
             }
             let named = match item {
+                syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
+                    scope.unexpanded_items = true;
+                    None
+                }
                 syn::Item::Type(item) => Some((
                     item.ident.to_string(),
                     Binding::Alias(Rc::new((item.generics.clone(), (*item.ty).clone()))),
@@ -354,10 +410,33 @@ impl Scope {
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
                 )),
-                syn::Item::Trait(item) => Some((
-                    item.ident.to_string(),
-                    Binding::Nominal(item.generics.clone()),
-                )),
+                syn::Item::Trait(item) => {
+                    for member in &item.items {
+                        use syn::ext::IdentExt;
+                        let (name, attrs) = match member {
+                            syn::TraitItem::Fn(item) => (&item.sig.ident, &item.attrs),
+                            syn::TraitItem::Const(item) => (&item.ident, &item.attrs),
+                            syn::TraitItem::Macro(item) => {
+                                scope.unknown_trait_items |=
+                                    attrs_presence(&item.attrs) != Presence::Inactive;
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        let name = name.unraw().to_string();
+                        if matches!(
+                            name.as_str(),
+                            "try_from" | "from" | "into" | "to_owned" | "to_string"
+                        ) && attrs_presence(attrs) != Presence::Inactive
+                        {
+                            scope.conversion_members.insert(name);
+                        }
+                    }
+                    Some((
+                        item.ident.to_string(),
+                        Binding::Nominal(item.generics.clone()),
+                    ))
+                }
                 syn::Item::TraitAlias(item) => Some((
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
@@ -387,6 +466,17 @@ impl Scope {
                         )
                     }));
                     for (name, target) in leaves {
+                        // Conditional imports lose their path below. A standard
+                        // import cannot introduce a competing trait in either arm
+                        // provided the standard roots are unshadowed at the call.
+                        if !matches!(
+                            &target, Some((path, _))
+                                if matches!(path.first().map(String::as_str), Some("std" | "core"))
+                        ) {
+                            scope.conversion_imports.push(name.clone());
+                        }
+                        scope.imports_try_from |= presence == Presence::Active
+                            && matches!(&target, Some((path, _)) if path == &["std", "convert", "TryFrom"]);
                         let binding = target.map_or(Binding::UnknownImport, |(path, absolute)| {
                             Binding::Import(path, absolute)
                         });
@@ -401,13 +491,20 @@ impl Scope {
                     None
                 }
                 syn::Item::ExternCrate(item) => {
+                    use syn::ext::IdentExt;
+                    let source = item.ident.unraw();
                     let name = item
                         .rename
                         .as_ref()
                         .map(|(_, name)| name)
                         .unwrap_or(&item.ident)
+                        .unraw()
                         .to_string();
-                    if item.ident == name && matches!(name.as_str(), "std" | "core") {
+                    let standard = source == "std" || source == "core";
+                    if presence == Presence::Active && standard {
+                        scope.standard_externs.insert(name.clone());
+                    }
+                    if source == name && standard {
                         None
                     } else {
                         Some((name, Binding::External))
@@ -466,33 +563,54 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct Catalog {
     owns_crate_root: bool,
+    extern_prelude: HashMap<String, String>,
+    library: Option<String>,
     modules: HashMap<Vec<String>, Rc<Scope>>,
     trait_statics: trait_statics::Index,
 }
 impl Catalog {
     pub(super) fn new(file: &syn::File) -> Rc<Self> {
-        Self::with_crate_root(file, true, Presence::Active)
+        Self::with_crate_root(file, true, Presence::Active, None)
+    }
+    pub(super) fn binary(file: &syn::File, name: &str, library: &syn::File) -> Rc<Self> {
+        Self::with_crate_root(file, true, Presence::Active, Some((name, library)))
     }
     pub(super) fn module_source(file: &syn::File) -> Rc<Self> {
         Self::module_source_with_presence(file, Presence::Active)
     }
     pub(super) fn module_source_with_presence(file: &syn::File, presence: Presence) -> Rc<Self> {
-        Self::with_crate_root(file, false, presence)
+        Self::with_crate_root(file, false, presence, None)
     }
-    fn with_crate_root(file: &syn::File, owns_crate_root: bool, presence: Presence) -> Rc<Self> {
+    fn with_crate_root(
+        file: &syn::File,
+        owns_crate_root: bool,
+        presence: Presence,
+        library: Option<(&str, &syn::File)>,
+    ) -> Rc<Self> {
         fn collect(
             items: &[syn::Item],
             module: Vec<String>,
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
-            trait_statics: &mut trait_statics::Index,
+            mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
-            trait_statics.collect(items, &module, conditional);
-            let mut scope = Scope::items(items.iter(), Some(&module));
+            let mut scope = if let Some(index) = trait_statics.as_deref_mut() {
+                index.collect(items, &module, conditional);
+                Scope::items(items.iter(), Some(&module))
+            } else {
+                // Only the sibling's module and enum declarations are indexed.
+                // Its implementations and values belong to the separately linked crate.
+                Scope::items(
+                    items
+                        .iter()
+                        .filter(|item| matches!(item, syn::Item::Mod(_) | syn::Item::Enum(_))),
+                    Some(&module),
+                )
+            };
+            scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
-            modules.insert(module.clone(), Rc::new(scope));
             for source_item in items {
                 let presence = item_presence(source_item);
                 if let syn::Item::Mod(item) = source_item
@@ -511,10 +629,14 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-                        trait_statics,
+                        trait_statics.as_deref_mut(),
                     );
                 }
             }
+            if !conditional {
+                scope.non_traits = conversion_imports::non_traits(items, &module, modules);
+            }
+            modules.insert(module, Rc::new(scope));
         }
         let mut modules = HashMap::new();
         let mut trait_statics = trait_statics::Index::default();
@@ -526,10 +648,53 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-            &mut trait_statics,
+            Some(&mut trait_statics),
         );
+        if file
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("no_core") || attr.path().is_ident("cfg_attr"))
+            && let Some(root) = modules.get_mut(&Vec::new())
+        {
+            Rc::make_mut(root).shadowed_macros.extend(PRELUDE_MACROS);
+        }
+        let library = library.and_then(|(name, source)| {
+            let root = vec![name.to_string()];
+            // Never overwrite a binary module with a same-spelled external crate.
+            if modules.contains_key(&root) {
+                return None;
+            }
+            collect(
+                &source.items,
+                root,
+                &mut modules,
+                attrs_presence(&source.attrs) != Presence::Active,
+                false,
+                None,
+            );
+            Some(name.to_string())
+        });
+        let mut extern_prelude = HashMap::new();
+        if !file.attrs.iter().any(|a| a.path().is_ident("no_core")) {
+            extern_prelude.insert("core".into(), "core".into());
+            if !file.attrs.iter().any(|a| a.path().is_ident("no_std")) {
+                extern_prelude.insert("std".into(), "std".into());
+            }
+        }
+        // Only crate-root extern declarations enter the extern prelude.
+        for item in &file.items {
+            if let syn::Item::ExternCrate(ext) = item
+                && item_presence(item) == Presence::Active
+            {
+                use syn::ext::IdentExt;
+                let alias = ext.rename.as_ref().map_or(&ext.ident, |(_, name)| name);
+                extern_prelude.insert(alias.unraw().to_string(), ext.ident.unraw().to_string());
+            }
+        }
         Rc::new(Self {
+            extern_prelude,
             modules,
+            library,
             owns_crate_root,
             trait_statics,
         })
@@ -542,12 +707,190 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    pub(super) fn with_type_arguments(&self, generics: &syn::Generics, arguments: &[Typ]) -> Self {
+        let mut frame = self.clone();
+        let mut scope = Scope::default();
+        for (param, argument) in generics
+            .type_params()
+            .filter(|p| attrs_presence(&p.attrs) == Presence::Active)
+            .zip(arguments)
+        {
+            scope.insert(
+                param.ident.to_string(),
+                Binding::Parameter(Rc::new(Resolved::Type(argument.clone()))),
+            );
+        }
+        frame.locals.push(Rc::new(scope));
+        frame
+    }
+
+    pub(super) fn declaration_path(&self, name: &str) -> Option<Vec<String>> {
+        let mut path = self.module.clone();
+        if let Some(local) = self.locals.last() {
+            path.push(format!("#block-{}", local.declaration_block?));
+        }
+        path.push(name.to_owned());
+        Some(path)
+    }
+    // None means this path could be a reexport of the standard trait.
+    pub(super) fn standard_trait(
+        &self,
+        path: &syn::Path,
+        module: &str,
+        name: &str,
+    ) -> Option<bool> {
+        if path.segments.iter().any(|s| !s.arguments.is_empty()) {
+            return None;
+        }
+        use syn::ext::IdentExt;
+        let mut parts: Vec<_> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.unraw().to_string())
+            .collect();
+        let mut absolute = path.leading_colon.is_some();
+        let mut visited = HashSet::new();
+        let mut scopes: Vec<_> = self
+            .catalog
+            .modules
+            .get(&self.module)
+            .into_iter()
+            .chain(&self.locals)
+            .collect();
+        'lookup: while let Some(first) = parts.first() {
+            let raw = format!("r#{first}");
+            let standard = match parts.as_slice() {
+                [_, m, n] if m == module && n == name => Some(true),
+                [_, m, n] if (m == "marker" && n == "Copy") || (m == "clone" && n == "Clone") => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            let local = |binding: &Binding| {
+                (parts.len() == 1 && matches!(binding, Binding::Visible(inner, _) if matches!(inner.as_ref(), Binding::Nominal(_)))).then_some(false)
+            };
+            if !absolute {
+                for (index, scope) in scopes.iter().enumerate().rev() {
+                    if scope.standard_externs.contains(first)
+                        || scope.standard_externs.contains(&raw)
+                    {
+                        return standard;
+                    }
+                    if let Some(binding) = scope
+                        .bindings
+                        .get(first)
+                        .or_else(|| scope.bindings.get(&raw))
+                    {
+                        return local(binding);
+                    }
+                    if let Some(imports) =
+                        scope.imports.get(first).or_else(|| scope.imports.get(&raw))
+                    {
+                        let [Binding::Visible(binding, _)] = imports.as_slice() else {
+                            return None;
+                        };
+                        let Binding::Import(prefix, rooted) = binding.as_ref() else {
+                            return None;
+                        };
+                        if !visited.insert((index, first.clone())) {
+                            return None;
+                        }
+                        parts.splice(
+                            ..1,
+                            prefix
+                                .iter()
+                                .map(|s| s.strip_prefix("r#").unwrap_or(s).to_owned()),
+                        );
+                        absolute = *rooted;
+                        // Resolve an import where it was declared, outside any inner shadows.
+                        scopes.truncate(index + 1);
+                        continue 'lookup;
+                    }
+                    if scope.glob {
+                        let mut declared = self.clone();
+                        declared.locals.truncate(index);
+                        let mut candidates = std::collections::BTreeSet::new();
+                        for spelling in [first, &raw] {
+                            glob_candidates(
+                                scope,
+                                &declared,
+                                spelling,
+                                &self.module,
+                                &mut HashSet::new(),
+                                &mut HashSet::new(),
+                                &mut candidates,
+                            )
+                            .ok()?;
+                        }
+                        if candidates.len() > 1 {
+                            return None;
+                        }
+                        if !candidates.is_empty() {
+                            let source = self.catalog.modules.get(candidates.first()?)?;
+                            return local(
+                                source
+                                    .bindings
+                                    .get(first)
+                                    .or_else(|| source.bindings.get(&raw))?,
+                            );
+                        }
+                    }
+                }
+                if parts.len() == 1
+                    && visited.is_empty()
+                    && self.catalog.owns_crate_root
+                    && self.implicit_prelude()
+                {
+                    return Some(first == name);
+                }
+            }
+            return match self.extern_prelude(first) {
+                Some("std" | "core") => standard,
+                _ => None,
+            };
+        }
+        None
+    }
+
+    pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
+        self.catalog
+            .extern_prelude
+            .get(name.strip_prefix("r#").unwrap_or(name))
+            .map(String::as_str)
+    }
+
+    pub(super) fn at_crate_root(&self) -> bool {
+        self.catalog.owns_crate_root && self.module.is_empty()
+    }
+
     pub(super) fn root(catalog: Rc<Catalog>) -> Self {
         Self {
             catalog,
             module: vec![],
             locals: vec![],
         }
+    }
+    pub(super) fn standard_macro(&self, name: &str) -> bool {
+        if !self.catalog.owns_crate_root || !self.source_is_active() || !self.implicit_prelude() {
+            return false;
+        }
+        // Textual macro definitions reach descendants; ordinary imports do
+        // not. Values and functions live in a different namespace.
+        let raw = format!("r#{name}");
+        let unbound = |scope: &Rc<Scope>| {
+            !scope.shadowed_macros.contains(name)
+                && !scope.glob
+                && !scope.imports.contains_key(name)
+                && !scope.imports.contains_key(&raw)
+        };
+        self.locals.iter().all(unbound)
+            && self.catalog.modules.get(&self.module).is_some_and(unbound)
+            && (0..self.module.len()).all(|i| {
+                self.catalog
+                    .modules
+                    .get(&self.module[..i])
+                    .is_some_and(|scope| !scope.shadowed_macros.contains(name))
+            })
     }
     pub(super) fn source_is_active(&self) -> bool {
         self.catalog
@@ -560,6 +903,57 @@ impl Frame {
             .modules
             .get(&self.module)
             .is_some_and(|scope| !scope.no_implicit_prelude)
+    }
+    /// A standalone module can't rule out macro bindings inherited from its parent.
+    pub(super) fn unshadowed_root_name(&self, name: &str) -> bool {
+        self.module.is_empty() && self.unshadowed_prelude_name(name)
+    }
+    pub(super) fn unshadowed_prelude_name(&self, name: &str) -> bool {
+        let Some(scope) = self.catalog.modules.get(&self.module) else {
+            return false;
+        };
+        self.catalog.owns_crate_root
+            && !scope.conditional
+            && !scope.no_implicit_prelude
+            && self.locals.iter().chain([scope]).all(|scope| {
+                let bound =
+                    |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
+                !scope.glob && !bound(name) && !bound(&format!("r#{name}"))
+            })
+    }
+    // A competing trait can use a different name. Do not guess which
+    // associated functions a glob, unresolved import or macro introduces.
+    pub(super) fn standard_conversion(&self, method: &str) -> bool {
+        if !self.source_is_active() || !self.implicit_prelude() {
+            return false;
+        }
+        // Only TryFrom requires a 2021+ prelude or an explicit import.
+        let mut available = method != "try_from"
+            || SOURCE_CFG.with(|cfg| cfg.borrow().as_ref().is_none_or(|cfg| cfg.try_from_prelude));
+        for scope in self
+            .locals
+            .iter()
+            .chain(self.catalog.modules.get(&self.module))
+        {
+            if scope.glob
+                || scope.unknown_trait_items
+                || scope
+                    .conversion_imports
+                    .iter()
+                    .any(|name| !self.non_trait_import(scope, name))
+                || scope.conversion_members.contains(method)
+                || method == "try_from" && scope.bindings.contains_key("TryFrom")
+                || scope
+                    .bindings
+                    .keys()
+                    .chain(scope.imports.keys())
+                    .any(|name| name.starts_with("r#") || matches!(name.as_str(), "std" | "core"))
+            {
+                return false;
+            }
+            available |= scope.imports_try_from;
+        }
+        available
     }
     pub(super) fn module(&self, name: &str) -> Self {
         let mut module = self.module.clone();
@@ -583,6 +977,21 @@ impl Frame {
         );
         let mut frame = self.clone();
         frame.locals.push(Rc::new(scope));
+        // A standard assertion can contain matches! and precede format!.
+        // An unknown expansion can introduce bindings for any of them.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Macro(m) = stmt
+                && attrs_presence(&m.attrs) != Presence::Inactive
+                && !PRELUDE_MACROS
+                    .into_iter()
+                    .any(|name| m.mac.path.is_ident(name) && frame.standard_macro(name))
+            {
+                Rc::make_mut(&mut frame.locals[self.locals.len()])
+                    .shadowed_macros
+                    .extend(PRELUDE_MACROS);
+                break;
+            }
+        }
         frame
     }
     pub(super) fn generics(&self, generics: &syn::Generics) -> Self {
@@ -617,8 +1026,18 @@ impl Frame {
     pub(super) fn enter(&self) -> Guard {
         Guard(CURRENT.with(|value| value.replace(Some(self.clone()))))
     }
-    fn root_frame(&self) -> Self {
-        Self::root(self.catalog.clone())
+    pub(super) fn in_library(&self) -> bool {
+        self.module
+            .first()
+            .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
+    }
+    pub(super) fn root_frame(&self) -> Self {
+        let root = Self::root(self.catalog.clone());
+        if self.in_library() {
+            root.module(&self.module[0])
+        } else {
+            root
+        }
     }
 }
 thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
@@ -634,6 +1053,40 @@ pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
 }
 
+pub(super) fn linked_crate() -> bool {
+    SOURCE_CFG.with(|cfg| {
+        cfg.borrow()
+            .as_ref()
+            .is_some_and(|cfg| cfg.role == crate::cargo_linker::CrateRoot::Linked)
+    })
+}
+
+pub(super) fn nested_in_linked_crate() -> bool {
+    linked_crate() && current().is_some_and(|frame| !frame.module.is_empty())
+}
+
+/// Look up a resolved identity, keeping the declaration scope for its field types.
+pub(super) fn enum_declaration(identity: &str) -> Option<(Frame, Rc<derive_macros::DeclaredEnum>)> {
+    let mut frame = current()?;
+    let from_library = frame.in_library();
+    let identity = identity.strip_prefix("crate::").unwrap_or(identity);
+    frame.module = identity.split("::").map(str::to_owned).collect();
+    let name = frame.module.pop()?;
+    // A library payload cannot refer back to an identically named binary type.
+    if from_library && !frame.in_library() {
+        return None;
+    }
+    frame.locals.clear();
+    let item = frame
+        .catalog
+        .modules
+        .get(&frame.module)?
+        .enums
+        .get(&name)?
+        .clone();
+    Some((frame, item))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum VariantUse {
     Expression,
@@ -641,17 +1094,31 @@ pub(super) enum VariantUse {
     StructPattern,
 }
 
+pub(super) enum PatternValue {
+    Variant(Box<(String, syn::Variant, i64)>),
+    Text { key: Key, value: String },
+}
+
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path, VariantUse::Expression)
+    resolve_enum_variant(path, VariantUse::Expression)
         .ok()
         .flatten()
+}
+
+pub(super) fn resolve_pattern_value(path: &syn::Path) -> Result<Option<PatternValue>, Failure> {
+    enum_variants::resolve(path, VariantUse::ValuePattern)
 }
 
 pub(super) fn resolve_enum_variant(
     path: &syn::Path,
     usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path, usage)
+    match enum_variants::resolve(path, usage)? {
+        Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
+        // Callers checking whether a name is a binder must not mistake a constant for one.
+        Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
+        None => Ok(None),
+    }
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
@@ -668,15 +1135,10 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
     let Typ::Named(identity) = source_signature_type(&typ).ok()? else {
         return None;
     };
-    let mut identity = crate::core_ir::source_types::nominal_identity(&identity)?
-        .split("::")
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let name = identity.pop()?;
-    let frame = current()?;
-    let item = frame.catalog.modules.get(&identity)?.enums.get(&name)?;
+    let identity = crate::core_ir::source_types::nominal_identity(&identity)?;
+    let (_, declared) = enum_declaration(identity)?;
     let mut tag = 0i64;
-    for variant in &item.variants {
+    for variant in &declared.item.variants {
         match attrs_presence(&variant.attrs) {
             Presence::Inactive => continue,
             Presence::Conditional => return None,
@@ -686,8 +1148,7 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
             tag = crate::core_ir::parse_int_literal(&super::compact_rust_tokens(value))?;
         }
         if variant.ident == member.ident {
-            identity.push(name);
-            return Some((identity.join("::"), variant.clone(), tag));
+            return Some((identity.to_string(), variant.clone(), tag));
         }
         tag = tag.checked_add(1)?;
     }
@@ -707,6 +1168,31 @@ pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
 /// Give the existing output lookup the signature's input owners. The guard
 /// restores the original generic frame before any body annotations resolve.
 pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+    // A single, non-generic borrowed input supplies the lifetime of an
+    // anonymous nominal result. A second borrow (even inside an alias) may
+    // make that choice ambiguous, so require a proven plain referent.
+    if let syn::ReturnType::Type(_, output) = &signature.output
+        && let syn::Type::Path(path) = output.as_ref()
+        && path.qself.is_none()
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|part| part.ident == "Option")
+        && signature.generics.params.is_empty()
+        && signature.inputs.len() == 1
+        && let syn::FnArg::Typed(input) = signature.inputs.first()?
+        && attrs_presence(&input.attrs) == Presence::Active
+        && let syn::Type::Reference(input) = input.ty.as_ref()
+        && input.lifetime.is_none()
+        && let Some(mut frame) = current()
+        && let Ok(Typ::Named(owner)) = source_signatures::source_type(&input.elem, &frame)
+        && (owner == crate::core_ir::source_types::STR
+            || crate::core_ir::source_types::nominal_identity(&owner).is_some())
+    {
+        Rc::make_mut(frame.locals.last_mut()?).elided_output = true;
+        return Some(frame.enter());
+    }
     if let syn::ReturnType::Type(_, output) = &signature.output
         && let syn::Type::Path(path) = output.as_ref()
         && path.qself.is_none()
@@ -805,7 +1291,7 @@ fn structural_failure(value: Resolved) -> Option<Failure> {
                 crate::core_ir::type_proofs::prefer_failure(failure, result.err())
             })
         }
-        Resolved::Type(_) => None,
+        Resolved::Type(_) | Resolved::VectorElement(_) => None,
         Resolved::Value | Resolved::Constant(_) => Some(Failure::Invalid(
             "source alias names a value instead of a type".into(),
         )),
@@ -823,6 +1309,8 @@ enum Resolved {
     Dependencies(Box<Resolved>, generic_aliases::Dependencies),
     Visible(Box<Resolved>, Extent),
     Type(Typ),
+    // Only Option payloads and tuple fields consume this checked element.
+    VectorElement(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
     ImportedTrait(String),
@@ -916,12 +1404,18 @@ fn visibility_extent(visibility: &syn::Visibility, declared: &[String]) -> Resul
     Ok(Extent::Module(owner))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupOrigin {
+    Direct,
+    Import,
+    AliasRhs,
+}
 #[derive(Clone, Copy)]
 struct LookupContext<'a> {
     arguments: Option<(&'a syn::PathArguments, &'a Frame)>,
     caller_active: Option<&'a HashSet<Key>>,
     declaration: bool,
-    alias_target: bool,
+    origin: LookupOrigin,
     source_qualified: bool,
     ordinary_value_owner: bool,
     constant_value: bool,
@@ -986,7 +1480,11 @@ fn path_type_with_mode(
             arguments: path.segments.last().map(|part| (&part.arguments, frame)),
             caller_active: Some(&caller_active),
             declaration,
-            alias_target,
+            origin: if alias_target {
+                LookupOrigin::AliasRhs
+            } else {
+                LookupOrigin::Direct
+            },
             source_qualified: false,
             ordinary_value_owner,
             constant_value: false,
@@ -1065,7 +1563,7 @@ fn scope_binding(
                     arguments: None,
                     caller_active: None,
                     declaration: true,
-                    alias_target: true,
+                    origin: LookupOrigin::Import,
                     source_qualified: false,
                     ordinary_value_owner: false,
                     constant_value,
@@ -1133,7 +1631,7 @@ fn glob_candidates(
             arguments: None,
             caller_active: None,
             declaration: true,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: false,
             constant_value: false,
@@ -1275,7 +1773,7 @@ fn scope_glob(
     context: LookupContext<'_>,
 ) -> Result<Option<Resolved>, Failure> {
     if scope.glob_sources.is_empty()
-        || (!context.alias_target
+        || (context.origin == LookupOrigin::Direct
             && !source_signatures::active()
             && !matches!(primitive(parts, generic)?, Resolved::Missing))
     {
@@ -1378,7 +1876,7 @@ fn resolve_parts(
     if first == "super" {
         let mut parent = frame.clone();
         parent.locals.clear();
-        if parent.module.pop().is_none() {
+        if parent.module.pop().is_none() || (parent.module.is_empty() && frame.in_library()) {
             return Err(unsupported("super alias path escapes the source module"));
         }
         return resolve_parts(
@@ -1391,7 +1889,24 @@ fn resolve_parts(
             context.qualified(),
         );
     }
+    // A Cargo library is in the extern prelude, not a child of `crate`.
+    // Absolute paths select it directly; relative paths check lexical bindings first.
+    let sibling = frame.catalog.library.as_ref() == Some(first) && !frame.in_library();
+    let library_path = |active: &mut HashSet<Key>| {
+        resolve_parts(
+            &parts[1..],
+            false,
+            generic,
+            &frame.root_frame().module(first),
+            access,
+            active,
+            context.qualified(),
+        )
+    };
     if absolute {
+        if sibling {
+            return library_path(active);
+        }
         if !matches!(first.as_str(), "std" | "core" | "alloc") {
             if context.ordinary_value_owner || context.constant_value {
                 return Ok(Resolved::Missing);
@@ -1492,7 +2007,11 @@ fn resolve_parts(
         let (binding, extent) = match binding {
             Binding::Visible(binding, visibility) => {
                 let extent = visibility_extent(&visibility, &frame.module)?;
-                if !extent.permits(access) {
+                if !extent.permits(access)
+                    || (frame.in_library()
+                        && access.first() != frame.module.first()
+                        && !matches!(visibility, syn::Visibility::Public(_)))
+                {
                     return Err(Failure::Invalid(format!(
                         "private source type binding `{first}`"
                     )));
@@ -1539,13 +2058,35 @@ fn resolve_parts(
                 "type parameter requires zero generic arguments".into(),
             )),
             Binding::Generic => Err(unsupported("generic type owner requires monomorphization")),
+            Binding::Nominal(generics)
+                if parts.len() == 1
+                    && depth == 0
+                    && generics.where_clause.is_none()
+                    && generics.params.len() == 1
+                    && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
+                        if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
+                    && context.arguments.is_some_and(|(args, caller)| {
+                        caller.locals.last().is_some_and(|scope| scope.elided_output)
+                            && match args {
+                                syn::PathArguments::None => true,
+                                syn::PathArguments::AngleBracketed(args) => args.args.len() == 1
+                                    && matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(lifetime)) if lifetime.ident == "_"),
+                                _ => false,
+                            }
+                    }) =>
+            {
+                let mut identity = frame.module.clone();
+                identity.push(first.clone());
+                let identity = identity.join("::");
+                Ok(Resolved::Type(if source_signatures::active() {
+                    crate::core_ir::source_types::nominal(&identity)
+                } else {
+                    Typ::Named(identity)
+                }))
+            }
             Binding::Nominal(generics) if parts.len() == 1 && source_signatures::active() => {
                 source_signatures::nominal(
-                    (depth == 0).then(|| {
-                        let mut identity = frame.module.clone();
-                        identity.push(first.clone());
-                        identity
-                    }),
+                    declared.declaration_path(first),
                     &generics,
                     context,
                     active,
@@ -1607,7 +2148,10 @@ fn resolve_parts(
                         arguments: context.arguments,
                         caller_active: context.caller_active,
                         declaration: context.declaration,
-                        alias_target: true,
+                        origin: match context.origin {
+                            LookupOrigin::Direct => LookupOrigin::Import,
+                            origin => origin,
+                        },
                         source_qualified: false,
                         ordinary_value_owner: context.ordinary_value_owner && parts.len() == 1,
                         constant_value: context.constant_value && parts.len() == 1,
@@ -1702,8 +2246,16 @@ fn resolve_parts(
             }
         });
     }
-    if context.source_qualified {
+    if context.source_qualified
+        || (context.origin == LookupOrigin::AliasRhs
+            && parts.len() == 1
+            && matches!(first.as_str(), "Vec" | "String")
+            && !frame.implicit_prelude())
+    {
         return Ok(Resolved::Missing);
+    }
+    if sibling && frame.implicit_prelude() {
+        return library_path(active);
     }
     let result = if source_signatures::active() {
         match source_signatures::builtin(parts, context, active)? {
@@ -1770,6 +2322,34 @@ fn nominal_runtime_type(obligations: &[NominalObligation]) -> Option<Typ> {
     (typ.canonical() == typ).then_some(typ)
 }
 
+fn vector_numeric_or_bool(typ: &Typ) -> bool {
+    matches!(typ, Typ::Bool)
+        || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some()
+            || crate::core_ir::rust_floats::is_proof(name))
+}
+
+pub(super) fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
+    match source {
+        Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Ok(Typ::String),
+        scalar if vector_numeric_or_bool(&scalar) => Ok(scalar),
+        _ => Err(unsupported("vector element lacks owned scalar storage")),
+    }
+}
+
+/// Neither a projected Result payload nor a string slice proves owned
+/// scalar storage for a vector annotation or constructor.
+pub(super) fn checked_vector_element(source: &syn::Type, mapped: Typ) -> Result<Typ, Failure> {
+    if (mapped == Typ::String
+        || matches!(&mapped, Typ::Named(name) if matches!(name.as_str(),
+            crate::core_ir::source_types::STR | crate::core_ir::rust_references::STRING_RESULT))
+        || vector_numeric_or_bool(&mapped))
+        && let Some(frame) = current()
+    {
+        return owned_vector_scalar(source_signatures::source_type(source, &frame)?);
+    }
+    Ok(mapped)
+}
+
 /// Result uses the error slot; Option and Box retain owned storage identities.
 /// Resolve aliases after lexical lookup, retaining every source dependency.
 fn runtime_enum(
@@ -1786,6 +2366,9 @@ fn runtime_enum(
         ["Result"] | ["std" | "core", "result", "Result"] => ("Result", 2),
         ["Option"] | ["std" | "core", "option", "Option"] => ("Option", 1),
         ["Box"] | ["std" | "alloc", "boxed", "Box"] => ("Box", 1),
+        ["Vec"] | ["std" | "alloc", "vec", "Vec"] if context.origin == LookupOrigin::AliasRhs => {
+            ("Vec", 1)
+        }
         _ => return Ok(None),
     };
     let Some((arguments, frame)) = context.arguments else {
@@ -1812,11 +2395,26 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        if name == "Vec" {
+            // Parameters substituted in runtime mode no longer have source identity.
+            if frame.locals.iter().any(|scope| scope.parameters) {
+                return Err(unsupported(
+                    "vector element requires source alias substitution",
+                ));
+            }
+            let _source = source_signatures::ensure_source_context(frame);
+            let value = source_signatures::rhs_type(argument, frame, active)?;
+            let dependencies = value.dependencies();
+            let element = owned_vector_scalar(source_signatures::exact(value)?)?;
+            return Ok(Some(
+                Resolved::VectorElement(element).with_dependencies(dependencies),
+            ));
+        }
         // The error slot returns T directly. A parameter proves its opaque
         // identity, not a layout, and cannot supply E or nested alias arguments.
         if name == "Result"
             && index == 0
-            && !context.alias_target
+            && context.origin == LookupOrigin::Direct
             && (parts.len() > 1 || frame.implicit_prelude())
             && let Some(scope) = frame.locals.last()
             && !scope.input_owners.is_empty()
@@ -1858,8 +2456,16 @@ fn runtime_enum(
         if let Some(failure) = structural_failure(value.clone()) {
             return Err(failure);
         }
-        if index == 0 {
-            let typ = match value.visibility().0 {
+        let value = value.visibility().0;
+        if let Resolved::VectorElement(element) = value {
+            if name != "Option" || (parts.len() == 1 && !frame.implicit_prelude()) {
+                return Err(unsupported(
+                    "vector aliases require an Option payload or tuple field",
+                ));
+            }
+            payload = Some(Typ::Vector(Box::new(element)));
+        } else if index == 0 {
+            let typ = match value {
                 Resolved::Type(typ) => typ,
                 Resolved::Nominal(obligations) => {
                     nominal_runtime_type(&obligations).ok_or_else(|| {
@@ -1880,6 +2486,10 @@ fn runtime_enum(
             crate::core_ir::rust_options::typ(typ)
         } else if name == "Box" {
             crate::core_ir::rust_boxes::typ(typ)
+        } else if name == "Result" && typ == Typ::String {
+            // Keep the source distinction through aliases and enclosing Option
+            // records. Only handling the error slot yields the String owner.
+            Typ::Named(crate::core_ir::rust_references::STRING_RESULT.into())
         } else {
             typ
         })
@@ -1902,14 +2512,23 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         {
             Some("String")
         }
-        // A path is its text, as `str` and `String` are. The library's own
-        // definition of these aliases depends on the target and is not read.
+        // Path methods compare components, not string prefixes. Keep the
+        // source identity through alias resolution until projecting storage.
         [root, module, name]
             if matches!(root.as_str(), "std" | "alloc")
                 && module == "path"
                 && matches!(name.as_str(), "Path" | "PathBuf") =>
         {
-            Some("Path")
+            if generic {
+                return Err(Failure::Invalid(
+                    "path type requires zero generic arguments".into(),
+                ));
+            }
+            return Ok(Resolved::Type(Typ::Named(if name == "Path" {
+                crate::core_ir::source_types::PATH.into()
+            } else {
+                crate::core_ir::source_types::PATH_BUF.into()
+            })));
         }
         _ => None,
     };
@@ -1917,18 +2536,19 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         .map_err(|_| unsupported("unresolved type path"))?;
     let integer = rust_integer_path(&path);
     if generic
-        && (integer.is_some()
-            || matches!(
-                builtin,
-                Some("bool" | "f32" | "f64" | "str" | "String" | "Path")
-            ))
+        && (integer.is_some() || matches!(builtin, Some("bool" | "f32" | "f64" | "str" | "String")))
     {
         return Err(Failure::Invalid(
             "primitive type requires zero generic arguments".into(),
         ));
     }
     match builtin {
-        Some("String" | "str" | "Path") => return Ok(Resolved::Type(Typ::String)),
+        Some("String") => return Ok(Resolved::Type(Typ::String)),
+        Some("str") => {
+            return Ok(Resolved::Type(Typ::Named(
+                crate::core_ir::source_types::STR.into(),
+            )));
+        }
         Some("bool") => return Ok(Resolved::Type(Typ::Bool)),
         Some("f32") => {
             return Ok(Resolved::Type(crate::core_ir::rust_floats::typ(
@@ -1957,6 +2577,9 @@ pub(super) fn resolve_in(frame: &Frame, path: &syn::Path) -> Result<Option<Typ>,
         .0
     {
         Resolved::Type(typ) => Ok(Some(typ)),
+        Resolved::VectorElement(_) => Err(unsupported(
+            "vector aliases require an Option payload or tuple field",
+        )),
         Resolved::Nominal(obligations) => {
             let failure = obligations
                 .iter()
@@ -1988,7 +2611,7 @@ pub(super) fn source_signature_type(source: &syn::Type) -> Result<Typ, Failure> 
 }
 
 /// Preserve explicit payload arguments and aliases after lexical ownership lookup.
-pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
+fn source_constructor(path: &syn::Path) -> Option<Typ> {
     let frame = current()?;
     let _source = source_signatures::ensure_source_context(&frame);
     let parts = path
@@ -2003,7 +2626,7 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
         }),
         caller_active: None,
         declaration: true,
-        alias_target: false,
+        origin: LookupOrigin::Direct,
         source_qualified: false,
         ordinary_value_owner: true,
         constant_value: false,
@@ -2024,6 +2647,20 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
     let Resolved::Type(source) = result.visibility().0 else {
         return None;
     };
+    Some(source)
+}
+
+pub(super) fn standard_pair_map(owner: &syn::Path) -> bool {
+    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == "#rust-source-signature:std:collections:HashMap")
+        && current().is_some_and(|frame| {
+            frame.catalog.owns_crate_root
+                && frame.implicit_prelude()
+                && frame.catalog.trait_statics.uncontested_iterator(&frame)
+        })
+}
+
+pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
+    let source = source_constructor(path)?;
     if matches!(&source, Typ::Named(name) if name == "#rust-source-signature:std:boxed:Box") {
         return Some(crate::core_ir::rust_boxes::NEW.into());
     }
@@ -2034,15 +2671,15 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
 }
 pub(super) fn source_callable_signature(
     signature: &syn::Signature,
+    owner: Option<&syn::Type>,
 ) -> Result<crate::core_ir::rust_callables::Signature, Failure> {
     if signature.asyncness.is_some() {
         return Err(unsupported(
             "async function item requires an owned future ABI",
         ));
     }
-    let _scope = generic_scope(&signature.generics);
     let frame = current().ok_or_else(|| unsupported("source callable catalog is not active"))?;
-    source_signatures::declaration(signature, &frame)
+    source_signatures::declaration(signature, &frame, owner)
 }
 
 /// Resolve a source module in the type namespace, independently of value-only imports.
@@ -2075,7 +2712,7 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
             arguments: None,
             caller_active: None,
             declaration: false,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: true,
             constant_value: false,
@@ -2112,6 +2749,11 @@ pub(super) fn resolve_trait_ufcs(
         .catalog
         .trait_statics
         .resolve_ufcs(qself, path, &frame)
+}
+
+pub(super) fn resolve_str_callback(item: &syn::ExprPath) -> Option<String> {
+    let frame = current()?;
+    frame.catalog.trait_statics.str_callback(item, &frame)
 }
 
 /// Validate the type-vs-trait syntactic role through imports and module paths.
@@ -2165,7 +2807,7 @@ pub(super) fn resolve_value_owner(path: &syn::Path) -> Result<Option<Typ>, Failu
                 .map(|segment| (&segment.arguments, &frame)),
             caller_active: Some(&caller_active),
             declaration: false,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: true,
             constant_value: false,
@@ -2337,7 +2979,7 @@ pub(super) fn usize_length(
                     arguments: None,
                     caller_active: None,
                     declaration: false,
-                    alias_target: false,
+                    origin: LookupOrigin::Direct,
                     source_qualified: false,
                     ordinary_value_owner: false,
                     constant_value: true,
@@ -2627,9 +3269,14 @@ mod tests {
 
     #[test]
     fn path_types_resolve_to_their_text_without_the_library_source() {
+        use crate::core_ir::rust_references::erase_type;
         for name in ["std::path::PathBuf", "std::path::Path"] {
             let root = frame("type Unused=u8;");
-            assert_eq!(query(&root, name), Ok(Some(Typ::String)), "{name}");
+            let typ = query(&root, name).unwrap().unwrap();
+            let source =
+                source_signatures::source_type(&syn::parse_str(name).unwrap(), &root).unwrap();
+            assert_eq!(typ, source, "{name}");
+            assert_eq!(erase_type(typ), Typ::String, "{name}");
         }
         // A path is the payload of a `Result`, written out in full or named
         // by an alias, as the functions of a program that return a path use it.
@@ -2644,7 +3291,13 @@ mod tests {
             ),
         ] {
             let root = frame(source);
-            assert_eq!(query(&root, path), Ok(Some(Typ::String)), "{source}");
+            let typ = query(&root, path).unwrap().unwrap();
+            assert_eq!(
+                typ,
+                Typ::Named(crate::core_ir::source_types::PATH_BUF.into()),
+                "{source}"
+            );
+            assert_eq!(erase_type(typ), Typ::String, "{source}");
         }
         // A path type takes no type arguments.
         let root = frame("type Unused=u8;");
@@ -2652,6 +3305,335 @@ mod tests {
             query(&root, "std::path::PathBuf<u8>"),
             Err(Failure::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn option_paths_only_coerce_borrowed_buffers_to_paths() {
+        let source = "
+            use std::path::{Path, PathBuf as Buffer};
+            fn stage(_: Option<&Path>) {}
+            fn build(bin: Buffer) { stage(Some(&bin)); }
+            fn edit(bin: &mut Buffer) -> Option<&mut Path> { Some(bin) }
+            fn view(bin: &mut Buffer) -> Option<&Path> { Some(bin) }
+            fn keep(p: Buffer) -> Option<Buffer> { Some(p) }
+            fn empty() -> Option<Buffer> { None }
+            fn unconverted(p: String) -> Option<Buffer> { Some(p) }
+            fn reverse(p: &Path) -> Option<&Buffer> { Some(p) }
+            fn shared(p: &Buffer) -> Option<&mut Path> { Some(p) }
+            fn missing_borrow(p: Buffer) { stage(Some(p)); }
+            fn text(p: &str) { stage(Some(p)); }
+            fn owned(p: &Buffer) -> Option<Buffer> { Some(p) }
+            fn projected(p: Buffer) -> Option<String> { Some(p) }";
+        let parsed = super::super::parse_rust_artifact_source(source, "paths").unwrap();
+        let normalized = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+        let invalid = [
+            "unconverted",
+            "reverse",
+            "shared",
+            "missing_borrow",
+            "text",
+            "owned",
+            "projected",
+        ];
+        assert_eq!(proofs.len(), invalid.len(), "{proofs:?}");
+        for name in invalid {
+            assert!(
+                proofs.get(name).is_some_and(Failure::is_invalid),
+                "{name}: {proofs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_vector_aliases_preserve_owned_elements_and_integer_widths() {
+        let root = frame(
+            "use std::vec::Vec as List; type Word = u16; type Words = List<Word>;
+             type Maybe<T> = Option<T>; type Flags = Maybe<Words>;",
+        );
+        assert_eq!(
+            query(&root, "Option<Vec<String>>"),
+            Ok(Some(crate::core_ir::rust_options::typ(Typ::Vector(
+                Box::new(Typ::String)
+            ))))
+        );
+        let words = Typ::Vector(Box::new(Typ::Named("#rust-integer-u16".into())));
+        for path in ["Option<Words>", "Flags"] {
+            assert_eq!(
+                query(&root, path),
+                Ok(Some(crate::core_ir::rust_options::typ(words.clone())))
+            );
+        }
+        for path in [
+            "Words",
+            "Box<Words>",
+            "Result<Words, bool>",
+            "Result<u8, Words>",
+        ] {
+            assert!(
+                matches!(query(&root, path), Err(Failure::Unsupported(_))),
+                "{path}"
+            );
+        }
+        // Ordinary Vec annotations keep the frontend's existing inference path.
+        let root = frame("use std::vec::Vec;");
+        assert_eq!(query(&root, "Vec<_>"), Ok(None));
+        assert_eq!(query(&root, "Vec<&str>"), Ok(None));
+    }
+
+    #[test]
+    fn vector_aliases_require_a_standard_owner_and_exact_element_storage() {
+        let root = frame("#![no_implicit_prelude] use ::std::string::String;");
+        assert_eq!(
+            query(&root, "::core::option::Option<::std::vec::Vec<String>>"),
+            Ok(Some(crate::core_ir::rust_options::typ(Typ::Vector(
+                Box::new(Typ::String)
+            ))))
+        );
+        for source in [
+            "#![no_implicit_prelude] type Bad = ::core::option::Option<Vec<u8>>;",
+            "#![no_implicit_prelude] type Bad = ::core::option::Option<::std::vec::Vec<String>>;",
+            "#![no_implicit_prelude] type Bad = Option<::std::vec::Vec<u8>>;",
+            "struct Vec<T>(T); type Bad = Option<Vec<u8>>;",
+            "struct String; type Bad = Option<Vec<String>>;",
+            "mod std {pub mod vec {}} type Bad = Option<std::vec::Vec<u8>>;",
+            "type Bad = Option<Vec<Missing>>;",
+            "type Text = str; type Bad = Option<Vec<Text>>;",
+            "type Bad = Option<Vec<&i64>>;",
+            "type Bad = Option<Vec<std::path::PathBuf>>;",
+            "type Bad = Option<Vec<Result<i64, bool>>>;",
+            "type List<T> = Vec<T>; type Bad = Option<List<Result<i64, bool>>>;",
+        ] {
+            assert!(
+                matches!(query(&frame(source), "Bad"), Err(Failure::Unsupported(_))),
+                "{source}"
+            );
+        }
+        for source in [
+            "type Bad = Option<Vec<u8, u16>>;",
+            "mod m { type Private = u8; } type Bad = Option<Vec<m::Private>>;",
+            "type Bad = Option<Vec<Bad>>;",
+        ] {
+            assert!(
+                matches!(query(&frame(source), "Bad"), Err(Failure::Invalid(_))),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_vectors_require_matching_source_integer_kinds_before_erasure() {
+        for (aliases, bytes, words) in [
+            ("", "(Vec<u8>, i64)", "(Vec<u16>, i64)"),
+            (
+                "type Bytes = (Vec<u8>, i64); type Words = (Vec<u16>, i64);",
+                "Bytes",
+                "Words",
+            ),
+        ] {
+            let source = format!(
+                "{aliases}
+                fn make(items: Vec<u8>) -> {bytes} {{ (items, 1) }}
+                fn take(pair: {bytes}) -> i64 {{ pair.1 }}
+                fn same(pair: {bytes}) -> i64 {{ take(pair) }}
+                fn weak() -> i64 {{ let items = vec![1, 19]; take((items, 23)) }}
+                fn weak_local() -> i64 {{
+                    let items = vec![19]; let v: Vec<u8> = items; take((v, 23))
+                }}
+                fn weak_branch(p: bool, bytes: Vec<u8>) -> i64 {{
+                    let items = vec![19]; let v = if p {{ items }} else {{ bytes }}; take((v, 23))
+                }}
+                fn wrong_branch(p: bool, words: Vec<u16>) -> i64 {{
+                    let items = vec![19]; let v = if p {{ words }} else {{ items }}; take((v, 23))
+                }}
+                fn wrong_tuple_branch(p: bool, words: Vec<u16>) -> i64 {{
+                    let items = vec![19];
+                    let pair = if p {{ (items, 23) }} else {{ (words, 23) }};
+                    take(pair)
+                }}
+                fn inferred() -> i64 {{ let items = vec![1, 300u16]; take((items, 23)) }}
+                fn construct(items: Vec<u16>) -> {bytes} {{ (items, 1) }}
+                fn signed(items: Vec<i8>) -> {bytes} {{ (items, 1) }}
+                fn forward(pair: {words}) -> i64 {{ take(pair) }}
+                fn local(pair: {words}) -> i64 {{ let other: {bytes} = pair; 42 }}
+                fn hidden(v: Vec<u16>) -> i64 {{ let items: Vec<u8> = v; take((items, 1)) }}
+                fn join(p: bool, a: {bytes}, b: {words}) -> i64 {{
+                    let pair = if p {{ a }} else {{ b }};
+                    take(pair)
+                }}
+                fn nested(pair: (bool, {words})) -> (bool, {bytes}) {{ pair }}"
+            );
+            let parsed = super::super::parse_rust_artifact_source(&source, "tuples").unwrap();
+            let normalized = crate::typecheck::normalize_module(
+                crate::parser_registry::ParserId::Rust,
+                &parsed.semantic,
+            );
+            let proofs =
+                crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+            let invalid = [
+                "construct",
+                "signed",
+                "forward",
+                "local",
+                "join",
+                "nested",
+                "inferred",
+                "hidden",
+                "wrong_branch",
+                "wrong_tuple_branch",
+            ];
+            assert_eq!(proofs.len(), invalid.len(), "{source}: {proofs:?}");
+            for name in invalid {
+                assert!(
+                    proofs.get(name).is_some_and(Failure::is_invalid),
+                    "{name}: {source}: {proofs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn option_vector_aliases_check_construction_and_forwarding_before_erasure() {
+        for (element, wrong) in [("String", "&str"), ("u8", "u16")] {
+            for (aliases, output) in [
+                (String::new(), format!("Option<Vec<{element}>>")),
+                (
+                    format!("type Item = {element}; type Flags = Option<std::vec::Vec<Item>>;"),
+                    "Flags".into(),
+                ),
+            ] {
+                let source = format!(
+                    "{aliases}
+                    fn present(items: Vec<{element}>) -> {output} {{ Some(items) }}
+                    fn absent() -> {output} {{ None }}
+                    fn mismatch(items: Vec<{wrong}>) -> {output} {{ Some(items) }}
+                    fn choose(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        Some(if p {{ a }} else {{ b }})
+                    }}
+                    fn select(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        Some(match p {{ true => a, false => b }})
+                    }}
+                    fn via_local(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_if(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        Some(if p {{ a }} else {{ b }})
+                    }}
+                    fn wrong_match(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        Some(match p {{ true => b, false => a }})
+                    }}
+                    fn wrong_inferred(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected = Some(if p {{ a }} else {{ b }});
+                        selected
+                    }}
+                    fn wrong_local(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_typed(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = match p {{ true => b, false => a }};
+                        Some(selected)
+                    }}
+                    fn wrong_annotation(p: bool, a: Vec<{wrong}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_binding(a: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = a;
+                        Some(selected)
+                    }}
+                    fn joined(p: bool, a: {output}, b: {output}) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        selected
+                    }}
+                    fn wrong_joined(p: bool, a: {output}, b: Option<Vec<u16>>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        selected
+                    }}
+                    fn forward(items: {output}) -> {output} {{ items }}
+                    fn wrong_return(p: bool, items: Option<Vec<u16>>) -> {output} {{
+                        if p {{ items }} else {{ None }}
+                    }}
+                    fn wrong_argument(items: Option<Vec<u16>>) -> {output} {{ forward(items) }}"
+                );
+                // The semantic-only parser intentionally erases reference proofs.
+                let parsed = super::super::parse_rust_artifact_source(&source, "options").unwrap();
+                let normalized = crate::typecheck::normalize_module(
+                    crate::parser_registry::ParserId::Rust,
+                    &parsed.semantic,
+                );
+                let proofs =
+                    crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+                let invalid_names = [
+                    "mismatch",
+                    "wrong_if",
+                    "wrong_match",
+                    "wrong_inferred",
+                    "wrong_local",
+                    "wrong_typed",
+                    "wrong_annotation",
+                    "wrong_binding",
+                    "wrong_joined",
+                    "wrong_return",
+                    "wrong_argument",
+                ];
+                assert_eq!(proofs.len(), invalid_names.len(), "{source}: {proofs:?}");
+                for invalid in invalid_names {
+                    assert!(
+                        proofs.get(invalid).is_some_and(Failure::is_invalid),
+                        "{source}: {proofs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn option_vector_aliases_do_not_trust_projected_input_storage() {
+        let source = "
+            use std::path::PathBuf as PathName;
+            type Entry = Result<u8, bool>;
+            type Bytes = Option<Vec<u8>>;
+            fn paths(v: Vec<std::path::PathBuf>) -> Option<Vec<String>> { Some(v) }
+            fn names() -> Option<Vec<String>> { let v: Vec<PathName> = Vec::new(); Some(v) }
+            fn text(v: Vec<str>) -> Option<Vec<String>> { Some(v) }
+            fn entries(v: Vec<Result<u8, bool>>) -> Bytes { Some(v) }
+            fn local() -> Bytes { let v: Vec<Entry> = Vec::new(); Some(v) }
+            fn explicit() -> Bytes { Some(Vec::<Result<u8, bool>>::new()) }
+            fn reserved() -> Bytes { Some(Vec::<Entry>::with_capacity(2)) }
+            fn wrong_tail() -> Bytes { let v = vec![11u8, 31u16]; Some(v) }
+            fn overflow() -> Bytes { let v = vec![11, 287]; let moved = v; Some(moved) }
+            fn conflict() -> u8 { let a = vec![11u8]; let b = if false { vec![31u16] } else { a }; b[0] }
+            fn empty(p: bool) -> Bytes { let v = if p { vec![] } else { vec![11, 31u8] }; Some(v) }
+            fn strings(v: Vec<String>) -> Option<Vec<String>> { Some(v) }
+            fn bytes() -> Bytes { type Byte = u8; Some(Vec::<Byte>::new()) }";
+        let parsed = super::super::parse_rust_artifact_source(source, "inputs").unwrap();
+        let normalized = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+        for name in [
+            "paths",
+            "names",
+            "text",
+            "entries",
+            "local",
+            "explicit",
+            "reserved",
+            "wrong_tail",
+            "overflow",
+            "conflict",
+        ] {
+            assert!(proofs.contains_key(name), "{name}: {proofs:?}");
+        }
+        assert!(!proofs.contains_key("empty"), "{proofs:?}");
+        assert!(!proofs.contains_key("strings"), "{proofs:?}");
+        assert!(!proofs.contains_key("bytes"), "{proofs:?}");
     }
 
     #[test]

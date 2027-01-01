@@ -50,12 +50,21 @@ pub fn add_reg64(rd: u8, rn: u8, rm: u8) -> u32 {
     0x8B00_0000 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
+pub fn add_lsr64(rd: u8, rn: u8, rm: u8, shift: u32) -> u32 {
+    assert!(shift < 64);
+    add_reg64(rd, rn, rm) | (1 << 22) | (shift << 10)
+}
+
 pub fn sub_reg64(rd: u8, rn: u8, rm: u8) -> u32 {
     0xCB00_0000 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
 pub fn mul64(rd: u8, rn: u8, rm: u8) -> u32 {
     0x9B00_7C00 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
+}
+
+pub fn smulh64(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9B40_7C00 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
 pub fn sdiv64(rd: u8, rn: u8, rm: u8) -> u32 {
@@ -93,6 +102,11 @@ pub fn lsr_reg64(rd: u8, rn: u8, rm: u8) -> u32 {
 
 pub fn asr_reg64(rd: u8, rn: u8, rm: u8) -> u32 {
     0x9AC0_2800 | ((rm as u32) << 16) | ((rn as u32) << 5) | rd as u32
+}
+
+pub fn asr_imm64(rd: u8, rn: u8, shift: u32) -> u32 {
+    assert!(shift < 64);
+    0x9340_FC00 | (shift << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
 pub fn bl(offset_bytes: i32) -> u32 {

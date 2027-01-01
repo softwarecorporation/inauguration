@@ -1,4 +1,4 @@
-//! Rust crates that a package in `.in` depends on.
+//! Rust crates that a package in `.in` or `.inx` depends on.
 //!
 //! Cargo fetches the crates that the `inauguration.package` of a package names
 //! with `kind: rust`, and compiles them into one static library, so that they
@@ -22,15 +22,35 @@ mod boot;
 const BUILD_DIR: &str = ".build/rust";
 const BOOT_TARGET: &str = "x86_64-unknown-none";
 
+pub(crate) fn is_package_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("in"))
+        || crate::compiler::inx::is_inx(path)
+}
+
 /// True when the package that holds `source` depends on a crate of Rust. The
 /// dependencies are not checked here: a program that depends on one is refused
 /// before it runs in the hosted JIT, which has no crate to call.
 pub fn depends_on_rust(source: &Path) -> bool {
-    if !source.extension().is_some_and(|ext| ext == "in") {
+    let directory = source.is_dir();
+    if !directory && !is_package_source(source) {
         return false;
     }
     discover_package_root(source).is_some_and(|root| {
+        if directory && root.root != source {
+            return false;
+        }
         load_package_manifest(&root.manifest_path).is_ok_and(|manifest| {
+            // A directory may have no source at its top level, or only an
+            // unrelated Rust file. Follow its own entry, as `in build` does.
+            if directory
+                && !manifest.entry.as_ref().is_some_and(|entry| {
+                    let path = source.join(entry);
+                    is_package_source(&path) && path.is_file()
+                })
+            {
+                return false;
+            }
             manifest
                 .dependencies
                 .values()
@@ -52,6 +72,7 @@ struct Crate {
     /// The requirement of Cargo, as `0.1.0` or `=0.1.0`.
     version: String,
     source: Source,
+    default_features: bool,
     features: Vec<String>,
     bytes_u32: Option<String>,
 }
@@ -98,9 +119,18 @@ impl Crate {
                 ));
             }
         };
+        let mut default_features = true;
         let mut features = Vec::new();
         let mut bytes_u32 = None;
         for (option, value) in &dependency.build {
+            if option == "default-features" {
+                default_features = value.parse().map_err(|_| {
+                    format!(
+                        "Rust dependency `{key}` needs `true` or `false` for `default-features`"
+                    )
+                })?;
+                continue;
+            }
             if option == "bytes-u32" {
                 if syn::parse_str::<syn::Ident>(value).is_err()
                     || crate::package_discover::sanitize_symbol_component(value) != *value
@@ -114,7 +144,7 @@ impl Crate {
             }
             if option != "features" {
                 return Err(format!(
-                    "Rust dependency `{key}` takes `features` or `bytes-u32` under `build`, not `{option}`"
+                    "Rust dependency `{key}` takes `features`, `default-features` or `bytes-u32` under `build`, not `{option}`"
                 ));
             }
             features.extend(
@@ -129,6 +159,7 @@ impl Crate {
             name: key.to_string(),
             version: dependency.version.clone(),
             source,
+            default_features,
             features,
             bytes_u32,
         })
@@ -155,7 +186,7 @@ impl RustPackage {
     /// Select the source and its Rust dependencies from one manifest snapshot.
     pub fn resolve(path: &Path) -> Result<(PathBuf, Option<Self>), String> {
         let directory = path.is_dir();
-        if !directory && !path.extension().is_some_and(|ext| ext == "in") {
+        if !directory && !is_package_source(path) {
             return Ok((path.to_owned(), None));
         }
         let Some(root) = discover_package_root(path).filter(|root| !directory || root.root == path)
@@ -204,7 +235,7 @@ impl RustPackage {
                     ),
                 );
             }
-            if !source.extension().is_some_and(|ext| ext == "in") {
+            if !is_package_source(&source) {
                 return Ok((source, None));
             }
             let canonical = source.canonicalize().map_err(|err| err.to_string())?;
@@ -294,6 +325,9 @@ impl RustPackage {
                     writeln!(manifest, "git = {url:?}\nrev = {rev:?}").unwrap();
                 }
             }
+            if !dependency.default_features {
+                manifest.push_str("default-features = false\n");
+            }
             if !dependency.features.is_empty() {
                 writeln!(manifest, "features = {:?}", dependency.features).unwrap();
             }
@@ -307,19 +341,40 @@ impl RustPackage {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
-            // Borrow a prefix of a local word, never a pointer supplied by .in.
-            // Every u32 fits in Int, leaving -1 for an invalid byte count.
+            // Every u32 fits in Int, leaving -1 for invalid arguments.
             if let Some(function) = &dependency.bytes_u32 {
                 let name = crate::package_discover::sanitize_symbol_component(&dependency.name);
                 writeln!(
                     lib,
                     r#"#[no_mangle]
 pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
+    if count > 8 {{ return -1; }}
+    in_bytes16_{name}_{function}(word, 0, count)
+}}
+
+#[no_mangle]
+pub extern "C" fn in_bytes16_{name}_{function}(first: i64, second: i64, count: i64) -> i64 {{
     let call: fn(&[u8]) -> u32 = dep{index}::{function};
-    match word.to_le_bytes().get(..count as usize) {{
-        Some(bytes) => i64::from(call(bytes)),
-        None => -1,
-    }}
+    if !(0..=16).contains(&count) {{ return -1; }}
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&first.to_le_bytes());
+    bytes[8..].copy_from_slice(&second.to_le_bytes());
+    i64::from(call(&bytes[..count as usize]))
+}}
+
+/// # Safety
+/// For a valid nonempty range, the caller must keep the prefix initialized,
+/// readable in one allocation and unmodified until this call returns.
+#[no_mangle]
+pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64, count: i64) -> i64 {{
+    let call: fn(&[u8]) -> u32 = dep{index}::{function};
+    if count < 0 || count > capacity {{ return -1; }}
+    if count == 0 {{ return i64::from(call(&[])); }}
+    if address <= 0 || address.checked_add(capacity).is_none() {{ return -1; }}
+    // SAFETY: all package targets are 64-bit. The checks bound the length
+    // and exclude null and wraparound; the caller guarantees the storage.
+    let bytes = unsafe {{ core::slice::from_raw_parts(address as *const u8, count as usize) }};
+    i64::from(call(bytes))
 }}"#
                 )
                 .unwrap();
@@ -691,7 +746,11 @@ mod tests {
             ),
             (
                 "  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      default-features: \"false\"\n",
-                "takes `features` or `bytes-u32` under `build`, not `default-features`",
+                "needs `true` or `false` for `default-features`",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    build:\n      default-feature: false\n",
+                "not `default-feature`",
             ),
             (
                 "  adder:\n    kind: rust\n    version: 0.1.0\n    build:\n      bytes-u32: hash();oops\n",

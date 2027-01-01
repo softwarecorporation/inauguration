@@ -25,6 +25,20 @@ env in build --path hello.in --out ./hello
 ./hello
 ```
 
+With the CLI built from this checkout, you can also write `hello.in` without type annotations:
+
+```in
+import std.io
+
+greet(message):
+  print(message)
+
+main:
+  greet("Hello, world!")
+```
+
+Run `env in canonicalize --path hello.in` to see `greet(message: String) -> void` and the rest of the typed program. The command leaves your file unchanged. See [how inference works](docs/in-language.md#quick-start-human-readable) and [how to call Rust in a mixed `.inx` file](docs/in-language.md#call-rust-from-a-mixed-inx-file).
+
 ## Core commands
 
 | Command | What it does |

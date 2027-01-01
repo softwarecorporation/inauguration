@@ -115,6 +115,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pixels"
           "$RUNNER_TEMP/pixels/bin/python" -m pip install Pillow==12.1.1
           PATH="$RUNNER_TEMP/pixels/bin:$PATH" bash scripts/check-rust-package-inuit.sh
+      - name: Rebuild the native .in compiler and compare generations
+        run: bash scripts/check-native-bootstrap.sh
 
   jit-conformance:
     name: JIT conformance

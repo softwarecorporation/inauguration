@@ -6,11 +6,53 @@
 
 **Crepuscularity** is the sibling UI stack (`.crepus`, GPUI, WASM sites). Inauguration owns compilation; crepuscularity owns rendering. The **docs-site** is a crepuscularity web target (`crepus web build` / `web serve`), same as crepuscularity’s own docs-site.
 
-Workflow flags and CI entry points stay in the repo [README](../../README.md#core-commands). This page is grammar, imports, and IR shape.
+Workflow flags and CI entry points stay in the repo [README](../README.md#core-commands). This page covers grammar, imports, and IR shape.
 
 ## Quick start (human-readable)
 
-Indent with spaces. Headers end with **`:`**; the compiler expands this to brace form internally (`normalize_human_in_source` in `in_lang_parse`).
+End a function header with `:` and indent its body with spaces. In the
+[addition example](../apps/in-sample/add.in), neither the arguments nor
+the result need a type annotation:
+
+```in
+add(a, b):
+  return a + b
+
+main:
+  let total = add(2, 3)
+  return total
+```
+
+`in execute apps/in-sample/add.in --verbose` reports `Int(5)`. The CLI
+exits with status 1 for a nonzero result. A native executable built with
+`in build --path apps/in-sample/add.in --out /tmp/add` exits with status 5.
+To see what the compiler inferred, run
+`in canonicalize --path apps/in-sample/add.in`. It writes the explicit
+agent form to standard output and leaves the source alone:
+
+```in
+fn add(a: Int, b: Int) -> Int {
+  return (a + b)
+}
+
+fn main() -> Int {
+  let total: Int = add(2, 3)
+  return total
+}
+```
+
+The compiler resolves local imports before it infers types. Each function
+has one signature shared by all calls. Calling `add(2, 3)` and then
+`add("a", "b")` gives a type conflict. If nothing calls `add` and the
+body leaves several types possible, the compiler asks for a concrete call
+or an explicit type. It never guesses a type for an omitted parameter.
+
+`in canonicalize --path agent.in --check` checks whether the file already
+matches the explicit output. Imported definitions stay in their own files.
+The compiler uses the same parser and type rules for both forms. It does
+not retry an invalid brace declaration as an indented function.
+
+### Declare capabilities and call a host function
 
 ```in
 import std.io
@@ -53,6 +95,40 @@ in execute --path hello.in
 in graph --path hello.in --json
 ```
 
+## Call Rust from a mixed `.inx` file
+
+In [mixed.inx](../apps/in-sample/mixed.inx), the indented `main` calls
+`add` in `.in` and passes 21 to the Rust function `twice`:
+
+```inx
+rust {
+  fn twice(x: i64) -> i64 { x * 2 }
+}
+
+add(a, b):
+  return a + b
+
+main:
+  let total = add(8, 13)
+  return twice(total)
+```
+
+`in execute apps/in-sample/mixed.inx --verbose` reports `Int(42)`.
+`in build --path apps/in-sample/mixed.inx --out /tmp/mixed` builds a
+native program that exits with 42.
+
+`in canonicalize --path apps/in-sample/mixed.inx` prints the explicit
+`.in` declarations followed by the original Rust regions in source order.
+Keep the `.inx` extension when saving this output. The compiler checks the
+Rust signatures before using them to infer the `.in` types.
+
+Start each `rust { ... }` region in column one. Each region must contain
+complete functions. Rust functions take and return `i64` or `bool` and
+can call one another. Their bodies support scalar expressions and returns.
+Keep `main` outside the Rust regions. Local Rust bindings, macros, generics,
+and calls from Rust back into `.in` are outside this subset. Only `.inx`
+accepts mixed source. `.in` and `.rs` keep their own grammars.
+
 ## Values from conditions and blocks
 
 Brace-form expressions can select a value with `if` or evaluate statements before a trailing block value:
@@ -69,7 +145,9 @@ A semicolon discards the last expression, leaving a unit value. A block-local bi
 
 ## Syntax by example
 
-Params are always **`name: Type`** in signatures. Prefer **human-readable** for docs and scripts; use **brace form** when you want explicit `{` / `}` or C-like bodies.
+Brace functions and external declarations use `name: Type` parameters.
+Indented functions can omit any or all of their parameter types and the
+return type. The first statement in each block sets its indentation.
 
 ### Human-readable rules
 
@@ -79,8 +157,9 @@ Params are always **`name: Type`** in signatures. Prefer **human-readable** for 
 | `needs capability.name` | `capability capability.name;` |
 | `enable my-extension` | `enable my-extension;` |
 | `Name:` then indented lines | Struct (`field: Type` per line) or function body |
+| `add(a, b):` | Function with inferred parameters and result |
 | `fn name(a: Int) -> String:` | Function with indented body |
-| `main:` | Entry function (same as `fn main() -> void`) |
+| `main:` | Entry function with inferred result, `void` when it returns no value |
 | `print "text"` | Call — becomes `print("text")` |
 | `host-log "msg"` | Bare words → call with string arg |
 | `bump` on its own line | Bare identifier → `bump()` |
@@ -147,10 +226,10 @@ Which JavaScript this runs is listed in [Language fronts](languages.md#npm-packa
 
 ### Rust crates in native packages
 
-A package in `.in` can depend on a crate of Rust. Cargo fetches the crates and
-compiles them into one static library, `in build` links that library with the
-program it compiles, and the program calls a function of a crate through
-`extern c fn`.
+A package with an `.in` or `.inx` entry can depend on Rust crates. Cargo
+compiles the crates into one static library. `in build` links that library
+with the program, which calls the exported functions through `extern c fn`.
+An `.inx` program can use both local `rust { ... }` functions and crate exports.
 
 Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
 If the directory also contains `Cargo.toml`, the directory build selects Cargo.
@@ -196,7 +275,12 @@ of Cargo. A crate comes from one of three places:
 
 When a crate hides its C functions behind features, name them under the
 dependency with `build:` and, indented below it, `features:` and the names
-separated by commas. `in install` leaves a Rust dependency alone: nothing of it
+separated by commas. Cargo enables the crate's defaults unless you also set
+`default-features: false` under `build:`. This affects that dependency only.
+Explicit features still apply, and another dependency can enable features
+of the same crate. Use unquoted `true` or `false`.
+
+`in install` leaves a Rust dependency alone: nothing of it
 is installed before a build. Build only packages that you trust, because Cargo
 runs the build scripts and the procedural macros of a crate.
 
@@ -218,6 +302,34 @@ For example, `in_bytes_crc32fast_hash(16711745, 3)` hashes `[65, 0, 255]` and
 returns `2736509288`. Counts outside 0 through 8 return `-1` without calling
 Rust. Use a single ASCII function name at the crate root. In the wrapper name,
 replace hyphens in the crate name with underscores.
+
+For up to 16 bytes, the same dependency also provides
+`extern c fn in_bytes16_crc32fast_hash(first: Int, second: Int, count: Int) -> Int;`.
+The first eight bytes come from `first`, then the next eight from `second`,
+both little-endian. Counts outside 0 through 16 return `-1`. For example,
+`in_bytes16_crc32fast_hash(4050765991979987505, 57, 9)` hashes the ASCII
+digits `123456789` and returns `3421780262`.
+
+For a caller-owned buffer, the same `bytes-u32` entry generates a third symbol:
+
+```in
+extern c fn in_buffer_crc32fast_hash(address: Int, capacity: Int, count: Int) -> Int;
+```
+
+All arguments and the result are signed 64-bit integers. Pass the address of
+the first byte, the available space in bytes starting there, and the number of
+bytes to read. For example, `in_buffer_crc32fast_hash(data, 24, 24)` hashes all
+24 bytes in memory order. The wrapper returns the crate's `u32` as a nonnegative
+`Int`. Negative lengths or `count > capacity` return `-1`. With valid lengths,
+zero `count` ignores the address and calls the crate with an empty slice, so
+`(0, 0, 0)` is valid. For nonempty input, a nonpositive address or an
+`address + capacity` that overflows `Int` returns `-1` before any read.
+
+**The caller must guarantee the storage is valid.** The wrapper cannot verify
+an allocation from an integer address or detect a false capacity. Keep the
+first `count` bytes initialized, readable in one live allocation and unchanged
+throughout the call. The wrapper borrows those bytes without copying, retaining
+or freeing them. Use the packed forms if you cannot guarantee that lifetime.
 
 For other functions, the crate must export a C interface: a symbol that keeps its
 name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
@@ -265,8 +377,9 @@ Choose a custom output outside `.build/rust`. The rest of that directory is
 reserved for the build lock, compiler output and Cargo files.
 Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
 compiles no crate that did not change. `--release` builds the crates in the
-release profile of Cargo. For hosted programs use `in build`. `in execute`
-refuses a program with Rust dependencies, and `--result-channel` is not supported.
+release profile of Cargo. Neither `in execute` nor `in compile --target jit`
+links a Cargo archive. Both refuse a package with Rust dependencies before
+running its entry. The native package build does not support `--result-channel`.
 
 ### Freestanding Rust and C++ in x86-64 boot images
 
@@ -313,7 +426,9 @@ Cargo build scripts run on the host.
 
 - Rust uses the same dependency sources and features as hosted builds. Install
   `rustup target add x86_64-unknown-none`. Supply `#![no_std]` library crates
-  with an rlib target and compatible default features. The generated release
+  with an rlib target. For example, add `default-features: false` alongside
+  `bytes-u32: hash` in the `crc32fast` example above to build without `std`.
+  The generated release
   staticlib supplies one panic handler that spins forever. No unwinding,
   allocator or hosted native libraries are supplied.
 - Each `kind: cpp` names one local `.cc`, `.cpp`, `.cxx` or `.a` file. `g++`
@@ -368,6 +483,7 @@ fn reach(px: f32, py: f32, w: f32, h: f32) -> f32 {
 A `Float` has `value.to_bits()` and `f64_from_bits(bits)` in the same way, for its 64 bits.
 
 - In `.in` a literal is read in the width of the type it is given to. `let value: f32 = 0.1;` is the `f32` nearest to 0.1, as it is in Rust. The JSON front carries a literal as a 64-bit float, so a program in `.icore` rounds it to 32 bits.
+- In `.in` and `.inx`, `+`, `-`, `*` and `/` convert an `Int` next to a `Float` to the nearest `Float`. For example, `3 / 2.0` gives `1.5`, while `3 / 2` gives `1`.
 - An `Int` becomes the nearest `f32` where an `f32` is expected.
 - Beside a value of type `Float`, a step is computed in 64 bits. A result that is then given to an `f32` is rounded to 32 bits there.
 - An `if` used as a value takes the width of its branches that are not literals. In `x + (if c { y } else { 0.0 })` with `x` and `y` of type `f32`, the `0.0` is an `f32` and the sum is rounded to 32 bits.
@@ -666,7 +782,7 @@ See [orchestration-compiler.md](orchestration-compiler.md).
 ## Types and bodies
 
 - Types: `Int`, `String`, `Bool`, `void` / `Void`, named structs, fixed-size array types (`[Type]`).
-- Params: `name: Type`.
+- Parameters: `name: Type`, or just `name` in an indented function.
 - Bodies: `let`, assign, `return`, `if` / `else`, `while`, calls, literals, array indexing, field access and assignment (bounded subset).
 
 ## Runtime boundaries

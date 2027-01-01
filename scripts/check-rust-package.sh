@@ -76,14 +76,33 @@ dependencies:
 EOF
     cat > "$online/main.in" <<'EOF'
 extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;
+extern c fn in_bytes16_crc32fast_hash(first: Int, second: Int, count: Int) -> Int;
+extern c fn in_buffer_crc32fast_hash(address: Int, capacity: Int, count: Int) -> Int;
+extern c fn malloc(size: Int) -> Int;
+extern c fn free(address: Int) -> Void;
 fn main() -> Int {
-    if in_bytes_crc32fast_hash(16711745, 3) == 2736509288 { return 42; }
-    return 1;
+    if in_bytes_crc32fast_hash(16711745, 3) != 2736509288 { return 1; }
+    if in_bytes16_crc32fast_hash(4050765991979987505, 57, 9) != 3421780262 { return 2; }
+    if in_buffer_crc32fast_hash(0, 0, 0) != 0 { return 3; }
+    let base = malloc(4098);
+    if base == 0 { return 4; }
+    let data = base + 1;
+    let i = 0;
+    while i < 4097 {
+        store8(data + i, i & 255);
+        i += 1;
+    }
+    if in_buffer_crc32fast_hash(data, 4097, 17) != 739785241 { return 5; }
+    if in_buffer_crc32fast_hash(data, 24, 24) != 2190845590 { return 6; }
+    if in_buffer_crc32fast_hash(data, 4097, 4097) != 3507920033 { return 7; }
+    if in_buffer_crc32fast_hash(data, 23, 24) != -1 { return 8; }
+    free(base);
+    return 42;
 }
 EOF
     "$IN" build --path "$online"
     exits "$online/.build/rust/app" 42
-    echo 'crates.io: crc32fast::hash matched the CRC of [65, 0, 255]'
+    echo 'crates.io: crc32fast::hash matched packed and borrowed inputs through 4097 bytes'
 fi
 
 # One copy of the crate for each of the three places it is found by. The copy
@@ -187,25 +206,91 @@ sed -i.bak 's/a + b$/a + b + 1/' "$tmp/path-crate/src/lib.rs"
 exits "$tmp/path/.build/rust/app" 43
 echo "path: an edited crate returns 43"
 
-# The crate has no C export for this Rust slice function.
+# The slice function requires an explicit feature and no hosted defaults.
+cat >> "$tmp/path-crate/Cargo.toml" <<'EOF'
+
+[features]
+default = ["hosted"]
+hosted = []
+checksum = []
+EOF
 cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'
+#[cfg(all(feature = "checksum", not(feature = "hosted")))]
 pub fn sum(bytes: &[u8]) -> u32 { bytes.iter().map(|&b| u32::from(b)).sum() }
 EOF
-printf '    build:\n      bytes-u32: sum\n' >> "$tmp/path/inauguration.package"
+cat >> "$tmp/path/inauguration.package" <<'EOF'
+    build:
+      default-features: false
+      features: checksum
+      bytes-u32: sum
+EOF
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn in_bytes_fixture_add_sum(word: Int, count: Int) -> Int;
+extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;
+extern c fn in_buffer_fixture_add_sum(address: Int, capacity: Int, count: Int) -> Int;
+extern c fn malloc(size: Int) -> Int;
+extern c fn free(address: Int) -> Void;
 fn main() -> Int {
     if in_bytes_fixture_add_sum(513, 1) != 1 { return 1; }
     if in_bytes_fixture_add_sum(513, 0) != 0 { return 2; }
     if in_bytes_fixture_add_sum(-1, 8) != 2040 { return 3; }
     if in_bytes_fixture_add_sum(513, 9) != -1 { return 4; }
     if in_bytes_fixture_add_sum(513, -1) != -1 { return 5; }
+    if in_bytes16_fixture_add_sum(513, 1027, 9) != 6 { return 6; }
+    if in_bytes16_fixture_add_sum(-1, -1, 16) != 4080 { return 7; }
+    if in_bytes16_fixture_add_sum(0, 0, 17) != -1 { return 8; }
+    if in_bytes16_fixture_add_sum(0, 0, -1) != -1 { return 9; }
+    if in_buffer_fixture_add_sum(0, 0, 0) != 0 { return 10; }
+    if in_buffer_fixture_add_sum(0, 1, 1) != -1 { return 11; }
+    if in_buffer_fixture_add_sum(0, -1, 0) != -1 { return 12; }
+    if in_buffer_fixture_add_sum(-1, 1, 1) != -1 { return 13; }
+    if in_buffer_fixture_add_sum(9223372036854775806, 2, 1) != -1 { return 14; }
+    let data = malloc(24);
+    if data == 0 { return 15; }
+    store64(data, 1);
+    store64(data + 8, 2);
+    store64(data + 16, -1);
+    if in_buffer_fixture_add_sum(data, 24, -1) != -1 { return 16; }
+    if in_buffer_fixture_add_sum(data, 23, 24) != -1 { return 17; }
+    if in_buffer_fixture_add_sum(data, 24, 17) != 258 { return 18; }
+    if in_buffer_fixture_add_sum(data, 24, 24) != 2043 { return 19; }
+    free(data);
     return 42;
 }
 EOF
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 42
-echo 'slice: zero to eight bytes accepted, invalid lengths rejected'
+echo 'slice: packed words and borrowed buffers accepted, invalid arguments rejected'
+
+# The mixed entry calls a local Rust function and a Cargo dependency. Only
+# the native package build links the latter, even after the archive exists.
+cat > "$tmp/path/mixed.INX" <<'EOF'
+rust {
+    fn twice(x: i64) -> i64 { x * 2 }
+}
+extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;
+main:
+    return in_bytes16_fixture_add_sum(513, twice(513) + 1, 9)
+EOF
+sed -i.bak 's/entry: main.in/entry: mixed.INX/' "$tmp/path/inauguration.package"
+for path in "$tmp/path" "$tmp/path/mixed.INX"; do
+    "$IN" build --path "$path" --out "$tmp/mixed"
+    exits "$tmp/mixed" 6
+done
+for path in "$tmp/registry/main.in" "$tmp/path/mixed.INX"; do
+    if "$IN" execute "$path" > "$tmp/execute.log" 2>&1; then
+        fail "executed $path without its crate"
+    fi
+    grep -q 'in build --path' "$tmp/execute.log" || fail "missing build instructions for $path"
+    if "$IN" compile --path "$path" --target jit --entry main --out "$tmp/jit" --json > "$tmp/jit.log" 2>&1; then
+        fail "compiled $path for JIT without its crate"
+    fi
+    grep -q 'jit-rust-package-unsupported' "$tmp/jit.log" || fail "wrong JIT refusal for $path"
+    grep -Eq '"execution_started":[[:space:]]*false' "$tmp/jit.log" || fail "JIT ran $path"
+done
+sed -i.bak 's/entry: mixed.INX/entry: main.in/' "$tmp/path/inauguration.package"
+echo 'mixed: Cargo and local Rust returned 6; neither JIT entry executed a package'
+
 sed -i.bak 's/bytes-u32: sum/bytes-u32: fixture_add/' "$tmp/path/inauguration.package"
 if "$IN" build --path "$tmp/path" > "$tmp/signature.log" 2>&1; then
     fail 'accepted an integer adder as a slice function'

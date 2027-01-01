@@ -188,6 +188,19 @@ pub(crate) fn lower_stmt(
                     .and_then(crate::core_ir::rust_references::aggregate_referent)
                     .is_none()
             {
+                if let Some(local_typ) = typ.as_ref().or_else(|| ctx.scalar_types.get(name))
+                    && let Some(Typ::Named(record)) =
+                        crate::core_ir::rust_references::aggregate_referent(local_typ)
+                    && matches!(
+                        local_typ,
+                        Typ::Named(raw)
+                            if crate::core_ir::rust_references::decode(raw)
+                                .is_some_and(|r| r.mutable)
+                    )
+                    && matches!(expr, Expr::Index { .. })
+                {
+                    crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &record)?;
+                }
                 super::lower_call::lower_struct_ptr_arg(
                     emitter,
                     ctx,
@@ -560,7 +573,7 @@ pub(crate) fn lower_store_local(
             if ctx.scalar_types.get(name).map(Typ::canonical) == Some(Typ::Void) {
                 emitter.emit_insns(&aarch64::load_i64(0, 0));
             }
-            emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, offset));
+            emitter.emit_u32(ctx.store_word(0, offset));
             if let Some(tag_offset) = ctx.error_types.get(name).copied() {
                 emit_error_type(emitter, ctx, expr, functions)?;
                 emitter.emit_u32(aarch64::str64(9, aarch64::REG_SP, tag_offset));
@@ -614,15 +627,35 @@ pub(crate) fn lower_store_local(
             ptr_offset,
             len_offset,
         } => {
-            lower_array_expr_into_regs(
-                emitter,
-                ctx,
-                expr,
-                &elem,
-                functions,
-                pending_calls,
-                fn_name,
-            )?;
+            // A local borrow shares the current frame, like a call argument.
+            // Return lowering would copy inline storage to outlive that frame.
+            if let Expr::Unary { op, expr: place } = expr
+                && crate::core_ir::rust_references::value_kind(op).is_some()
+                && let Expr::Ident(id) = place.as_ref()
+                && let Some(LocalSlot::Array { offsets, .. }) = ctx.locals.get(id)
+                && !offsets.is_empty()
+            {
+                super::lower_call::lower_array_call_arg(
+                    emitter,
+                    ctx,
+                    expr,
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            } else {
+                lower_array_expr_into_regs(
+                    emitter,
+                    ctx,
+                    expr,
+                    &elem,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            }
             emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ptr_offset));
             emitter.emit_u32(aarch64::str64(1, aarch64::REG_SP, len_offset));
             Ok(())
@@ -662,6 +695,11 @@ pub(crate) fn lower_field_assign(
     fn_name: &str,
 ) -> Result<(), String> {
     if let Expr::Index { base: array, index } = base {
+        if let Some(Typ::Array(elem)) =
+            lower_expr::native_expr_type(array, ctx, functions).map(|typ| typ.canonical())
+        {
+            super::lower_util::flat_record_array_fields(&elem, ctx.structs)?;
+        }
         let saved_value = ctx.acquire_binop_temp(fn_name)?;
         let place = lower_expr::stage_record_index_place(
             emitter,
@@ -882,6 +920,7 @@ pub(crate) fn lower_index_assign(
         lower_expr::native_expr_type(base, ctx, functions).map(|typ| typ.canonical())
         && let Typ::Named(typ) = elem.canonical()
     {
+        crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &typ)?;
         let place = lower_expr::stage_record_index_place(
             emitter,
             ctx,
@@ -962,12 +1001,38 @@ pub(crate) fn lower_index_assign(
             len_offset,
         }
     } else if matches!(base, Expr::Index { .. } | Expr::Field { .. }) {
-        let Some(Typ::Array(elem)) = lower_expr::native_expr_type(base, ctx, functions) else {
-            return Err("native-lower: indexed store base must be an array".into());
-        };
         let ptr_offset = ctx.acquire_binop_temp(fn_name)?;
         let len_offset = ctx.acquire_binop_temp(fn_name)?;
-        lower_array_expr_into_regs(emitter, ctx, base, &elem, functions, pending_calls, fn_name)?;
+        let elem = match lower_expr::native_expr_type(base, ctx, functions) {
+            Some(Typ::Array(elem)) => {
+                lower_array_expr_into_regs(
+                    emitter,
+                    ctx,
+                    base,
+                    &elem,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+                elem
+            }
+            Some(Typ::Vector(elem))
+                if matches!(elem.canonical(), Typ::Int | Typ::Bool | Typ::Float) =>
+            {
+                super::lower_call::lower_vector_call_arg(
+                    emitter,
+                    ctx,
+                    base,
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+                elem
+            }
+            _ => return Err("native-lower: indexed store needs an array or scalar vector".into()),
+        };
         emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ptr_offset));
         emitter.emit_u32(aarch64::str64(1, aarch64::REG_SP, len_offset));
         global_temps = true;
@@ -1153,7 +1218,8 @@ pub(crate) fn lower_struct_expr_into_slots(
             pending_calls,
             fn_name,
         )?;
-        let expected = crate::native_emit::struct_layout::flat_record_fields(ctx.structs, typ)?;
+        let expected =
+            crate::native_emit::struct_layout::local_record_array_fields(ctx.structs, typ)?;
         if schema != expected {
             return Err("native-lower: indexed record value type mismatch".into());
         }
@@ -2364,6 +2430,37 @@ pub(crate) fn lower_match(
     Ok(())
 }
 
+fn validate_record_array_init(
+    ctx: &LowerCtx<'_>,
+    value: &Expr,
+    typ: &str,
+    functions: &HashMap<String, FunctionInfo>,
+    fn_name: &str,
+) -> Result<(), String> {
+    let Expr::StructInit { fields: values, .. } = value else {
+        return Ok(());
+    };
+    let schema = native_struct_fields(ctx.structs, typ, fn_name)?;
+    for (name, field_value) in values {
+        let expected = schema
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, typ)| typ)
+            .ok_or("native-lower: unknown record array initializer field")?;
+        let actual = lower_expr::native_expr_type(field_value, ctx, functions)
+            .ok_or("native-lower: unknown record array initializer value type")?;
+        if !array_item_matches(expected, &actual) {
+            return Err("native-lower: record array initializer field type mismatch".into());
+        }
+        if let Typ::Named(child) = expected.canonical()
+            && ctx.structs.contains_key(&child)
+        {
+            validate_record_array_init(ctx, field_value, &child, functions, fn_name)?;
+        }
+    }
+    Ok(())
+}
+
 fn stage_record_array_value(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -2378,20 +2475,7 @@ fn stage_record_array_value(
     {
         return Err("native-lower: record array value type mismatch".into());
     }
-    if let Expr::StructInit { fields: values, .. } = value {
-        for (name, value) in values {
-            let expected = fields
-                .iter()
-                .find(|(field, _)| field == name)
-                .map(|(_, typ)| typ)
-                .ok_or("native-lower: unknown record array initializer field")?;
-            let actual = lower_expr::native_expr_type(value, ctx, functions)
-                .ok_or("native-lower: unknown record array initializer value type")?;
-            if !array_item_matches(expected, &actual) {
-                return Err("native-lower: record array initializer field type mismatch".into());
-            }
-        }
-    }
+    validate_record_array_init(ctx, value, typ, functions, fn_name)?;
     let offset = ctx.acquire_record_array_scratch(fields.len(), fn_name)?;
     let slots: HashMap<_, _> = fields
         .iter()

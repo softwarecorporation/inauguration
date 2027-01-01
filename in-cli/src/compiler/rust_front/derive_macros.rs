@@ -1,16 +1,16 @@
-//! Owned expansion of the procedural macros listed in [`OWNED_MACROS`].
+//! Owned expansion of the procedural macros listed in [`OWNED_MACROS`]
+//! and the built-in `Clone` and `Copy` derives for supported source enums.
 //!
-//! Right after the compiler expands `macro_rules!` items, and before any
-//! lowering, it expands each derive in that list itself: it emits the
-//! declarations the real derive emits, with bodies written against operations
-//! the engine implements. It never runs a macro's own code and never calls
-//! rustc. Any other derive is left on the item as before. Anything an owned
-//! derive does not model is refused where the item is defined, and is never
-//! expanded as something else.
+//! After `macro_rules!` expansion, emit declarations using operations the
+//! engine implements. Never run a macro crate or call rustc. Leave an
+//! unproven derive alone rather than expanding it as something else.
 use super::*;
 use crate::clap_runtime::{Arg, Command, Kind};
 use crate::core_ir::type_proofs::ResolutionFailure;
 use std::collections::HashMap;
+use std::rc::Rc;
+use syn::ext::IdentExt;
+use syn::visit::{self, Visit};
 
 /// A procedural macro this compiler expands itself, and what it supports.
 pub(crate) struct OwnedMacro {
@@ -22,8 +22,7 @@ pub(crate) struct OwnedMacro {
     pub(crate) supports: &'static str,
 }
 
-/// Every procedural macro this compiler expands. A derive or a macro that is
-/// not listed here is not expanded.
+/// Every external procedural macro this compiler expands.
 pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
     OwnedMacro {
         path: "clap::Parser",
@@ -106,18 +105,15 @@ impl ClapImports {
     }
 }
 
+type DeriveList = syn::punctuated::Punctuated<syn::Path, syn::Token![,]>;
+
 /// The owned derives an item carries. A derive written as a single name is
 /// clap's when the item's module imports that name from `clap`.
 fn owned(attrs: &[syn::Attribute], imports: &ClapImports) -> Vec<&'static OwnedMacro> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("derive"))
-        .filter_map(|attr| {
-            attr.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-            )
-            .ok()
-        })
+        .filter_map(|attr| attr.parse_args_with(DeriveList::parse_terminated).ok())
         .flatten()
         .filter_map(|path| {
             let mut segments = path.segments.iter();
@@ -157,13 +153,9 @@ pub(super) fn expand_struct(
     {
         return;
     }
-    let enums = enum_items(items);
-    let library = library_enums(base_dir);
     let consts = string_consts(items);
     let expansion = Expansion {
-        enums: &enums,
         consts: &consts,
-        library: &library,
         base_dir,
     };
     let name = item.ident.to_string();
@@ -190,6 +182,757 @@ pub(super) fn expand_struct(
     });
 }
 
+/// An impl in a block still participates in Rust method lookup, even though
+/// block items do not become method declarations in Core IR.
+#[derive(Default)]
+pub(super) struct CloneProviders {
+    incomplete: bool,
+    inherent: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for CloneProviders {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.incomplete || type_aliases::item_presence(item) == type_aliases::Presence::Inactive
+        {
+            return;
+        }
+        let macro_import = |attrs: &[syn::Attribute]| {
+            attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr"))
+        };
+        match item {
+            syn::Item::Macro(_) => self.incomplete = true,
+            syn::Item::Mod(module) if module.content.is_none() || macro_import(&module.attrs) => {
+                self.incomplete = true
+            }
+            syn::Item::ExternCrate(external) if macro_import(&external.attrs) => {
+                self.incomplete = true
+            }
+            _ => visit::visit_item(self, item),
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if let syn::Stmt::Item(item @ (syn::Item::Impl(_) | syn::Item::Mod(_))) = stmt
+            && type_aliases::item_presence(item) != type_aliases::Presence::Inactive
+        {
+            self.incomplete = true;
+        } else if !self.incomplete {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_item_impl(&mut self, implementation: &'ast syn::ItemImpl) {
+        for member in &implementation.items {
+            if let syn::ImplItem::Macro(_) = member {
+                self.incomplete = true;
+                return;
+            }
+            if let syn::ImplItem::Fn(method) = member
+                && method.sig.ident.unraw() == "clone"
+                && let Some(receiver) = method.sig.receiver()
+                && type_aliases::attrs_presence(&method.attrs) != type_aliases::Presence::Inactive
+            {
+                let owner = match implementation.self_ty.as_ref() {
+                    syn::Type::Path(ty) if implementation.generics.params.is_empty() => {
+                        ty.path.segments.last()
+                    }
+                    _ => None,
+                };
+                let Some(owner) = owner else {
+                    self.incomplete = true;
+                    return;
+                };
+                // A shared inherent receiver takes precedence. Other receiver
+                // ranks need both providers visible so lookup can refuse them.
+                if method.sig.ident != "clone"
+                    || owner.ident != owner.ident.unraw()
+                    || (implementation.trait_.is_none()
+                        && receiver.reference.is_some()
+                        && receiver.mutability.is_none())
+                {
+                    self.inherent.insert(owner.ident.unraw().to_string());
+                }
+            }
+        }
+        visit::visit_item_impl(self, implementation);
+    }
+
+    fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
+        if method.default.is_some() && method.sig.ident.unraw() == "clone" {
+            self.incomplete = true;
+        } else {
+            visit::visit_trait_item_fn(self, method);
+        }
+    }
+}
+
+/// `use std::fmt::Debug as Clone` derives Debug instead. A glob, unresolved
+/// item macro or macro import likewise prevents proving a built-in name.
+fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::Frame) -> bool {
+    let mut derives = HashSet::new();
+    for attr in &item.attrs {
+        if attr.path().is_ident("cfg")
+            || attr.path().is_ident("doc")
+            || attr.path().is_ident("allow")
+        {
+            continue;
+        }
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+        let Ok(paths) = attr.parse_args_with(DeriveList::parse_terminated) else {
+            return false;
+        };
+        for path in paths {
+            let spelling = compact_rust_tokens(&path);
+            let name = match spelling.as_str() {
+                "std::clone::Clone"
+                    if frame.unshadowed_root_name("std")
+                        && !file.attrs.iter().any(|attr| attr.path().is_ident("no_std")) =>
+                {
+                    "Clone"
+                }
+                "core::clone::Clone" if frame.unshadowed_root_name("core") => "Clone",
+                "::std::clone::Clone" | "::core::clone::Clone"
+                    if unary_methods::standard_trait(&path, file, "clone", "Clone") =>
+                {
+                    "Clone"
+                }
+                "Clone" | "Copy" | "Debug" | "Eq" | "PartialEq" | "Hash" | "Ord" | "PartialOrd" => {
+                    &spelling
+                }
+                _ => return false,
+            };
+            if (path.leading_colon.is_none() && !frame.unshadowed_root_name(name))
+                || !derives.insert(name.to_owned())
+            {
+                return false;
+            }
+        }
+    }
+    derives.contains("Clone")
+        && frame.unshadowed_root_name("derive")
+        && !file
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
+}
+
+// Use source identities here: aliases can name the owner, and different
+// nominal types can have the same runtime representation.
+fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
+    if matches!(actual, syn::Type::Path(p) if p.path.is_ident("Self")) {
+        return false;
+    }
+    match (
+        type_aliases::source_signature_type(owner),
+        type_aliases::source_signature_type(actual),
+    ) {
+        (Ok(expected), Ok(found)) => expected != found,
+        _ => false,
+    }
+}
+
+// Implementations may follow their use or live in a different module. Only
+// compare resolved owners, and only require completeness for a whole crate.
+#[derive(Default)]
+pub(super) struct CopyObligations<'a> {
+    declarations: HashMap<String, CopyDeclaration<'a>>,
+    copies: Vec<CopyOwner>,
+    clones: HashSet<CopyOwner>,
+    possible_impls: Vec<(CopyOwner, &'static str)>,
+    unresolved_owners: HashSet<&'static str>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CopyOwner {
+    identity: String,
+    arguments: Vec<Typ>,
+}
+
+impl CopyOwner {
+    fn may_cover(&self, target: &Self) -> bool {
+        fn matches_type(pattern: &Typ, actual: &Typ, bindings: &mut HashMap<String, Typ>) -> bool {
+            if let Typ::Generic(name) = pattern {
+                return bindings
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone())
+                    == actual;
+            }
+            if pattern == actual {
+                return true;
+            }
+            let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
+                return false;
+            };
+            if p == "#rust-source-signature:ref" && a == "#rust-source-signature:ref-static" {
+                return true;
+            }
+            let (Some(p), Some(a)) = (
+                crate::core_ir::tuples::fields(p),
+                crate::core_ir::tuples::fields(a),
+            ) else {
+                return false;
+            };
+            p.len() == a.len()
+                && p.iter()
+                    .zip(&a)
+                    .all(|((_, p), (_, a))| matches_type(p, a, bindings))
+        }
+        let mut bindings = HashMap::new();
+        self.identity == target.identity
+            && self.arguments.len() == target.arguments.len()
+            && self
+                .arguments
+                .iter()
+                .zip(&target.arguments)
+                .all(|(p, a)| matches_type(p, a, &mut bindings))
+    }
+
+    fn from_signature(name: &str) -> Option<Self> {
+        use crate::core_ir::source_types::nominal_identity;
+        if let Some(identity) = nominal_identity(name) {
+            return Some(Self {
+                identity: identity.to_owned(),
+                arguments: vec![],
+            });
+        }
+        let mut fields = crate::core_ir::tuples::fields(name)?.into_iter();
+        let (_, Typ::Named(constructor)) = fields.next()? else {
+            return None;
+        };
+        Some(Self {
+            identity: nominal_identity(&constructor)?.to_owned(),
+            arguments: fields.map(|(_, ty)| ty).collect(),
+        })
+    }
+}
+
+struct CopyDeclaration<'a> {
+    scope: type_aliases::Frame,
+    generics: &'a syn::Generics,
+    attrs: &'a [syn::Attribute],
+    fields: Vec<&'a syn::Field>,
+}
+
+fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
+    // Unknown conditions can defer a missing-impl diagnostic, never prove a use.
+    fn applies(meta: &syn::Meta, name: &str) -> bool {
+        let syn::Meta::List(list) = meta else {
+            return false;
+        };
+        if list.path.is_ident("cfg_attr") {
+            return type_aliases::meta_arguments(list).is_some_and(|args| {
+                args.split_first().is_some_and(|(condition, attrs)| {
+                    type_aliases::cfg_predicate(condition) != type_aliases::Presence::Inactive
+                        && attrs.iter().any(|attr| applies(attr, name))
+                })
+            });
+        }
+        list.path.is_ident("derive")
+            && list
+                .parse_args_with(DeriveList::parse_terminated)
+                .is_ok_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
+                })
+    }
+    attrs.iter().any(|attr| applies(&attr.meta, name))
+}
+
+impl<'a> CopyObligations<'a> {
+    pub(super) fn conditional_impl(&mut self, item: &syn::ItemImpl) {
+        let Some((None, path, _)) = &item.trait_ else {
+            return;
+        };
+        let Some(frame) = type_aliases::current() else {
+            return;
+        };
+        for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+            if frame.standard_trait(path, module, name) == Some(false) {
+                continue;
+            }
+            match type_aliases::copy_pattern(&item.self_ty) {
+                Ok(Typ::Named(ty)) => self.possible_owner(&ty, name),
+                Err(_) => {
+                    self.unresolved_owners.insert(name);
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn possible_owner(&mut self, ty: &str, name: &'static str) {
+        if let Some(owner) = CopyOwner::from_signature(ty) {
+            self.possible_impls.push((owner, name));
+        }
+    }
+
+    pub(super) fn declare(
+        &mut self,
+        scope: &type_aliases::Frame,
+        name: &syn::Ident,
+        generics: &'a syn::Generics,
+        attrs: &'a [syn::Attribute],
+        fields: impl Iterator<Item = &'a syn::Field>,
+    ) {
+        if let Some(path) = scope.declaration_path(&name.to_string()) {
+            self.declarations.insert(
+                path.join("::"),
+                CopyDeclaration {
+                    scope: scope.clone(),
+                    generics,
+                    attrs,
+                    fields: fields.collect(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn check(self) -> Result<(), String> {
+        use type_aliases::Presence;
+        // Visit a nominal field only once, including mutually recursive types.
+        let mut pending: Vec<_> = self
+            .copies
+            .iter()
+            .cloned()
+            .map(|ty| (ty, Vec::new()))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((ty, mut ancestors)) = pending.pop() {
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            let owner = &ty.identity;
+            let Some(item) = self.declarations.get(owner) else {
+                continue;
+            };
+            // A possible glob candidate, unknown cfg or unresolved name defers
+            // this report. Unrepresentable owner arguments defer it for the
+            // whole trait: we cannot rule out an alias of this owner.
+            let uncertain = |name: &str| {
+                self.unresolved_owners.contains(name)
+                    || self
+                        .possible_impls
+                        .iter()
+                        .any(|(pattern, kind)| *kind == name && pattern.may_cover(&ty))
+            };
+            if !self.copies.iter().any(|p| p.may_cover(&ty))
+                && !uncertain("Copy")
+                && !may_derive(item.attrs, "Copy")
+            {
+                return Err(format!(
+                    "standard Copy requires Copy fields: `{owner}` is not Copy"
+                ));
+            }
+            if !self.clones.iter().any(|p| p.may_cover(&ty))
+                && !uncertain("Clone")
+                && !may_derive(item.attrs, "Clone")
+            {
+                return Err(format!("standard Copy requires Clone for `{owner}`"));
+            }
+            // A recursive declaration can grow its arguments on every substitution.
+            // Nested finite uses such as Wrapper<Wrapper<i64>> shrink instead.
+            let size: usize = ty
+                .arguments
+                .iter()
+                .map(|t| match t {
+                    Typ::Named(n) => n.len(),
+                    _ => 1,
+                })
+                .sum();
+            if ancestors.iter().any(|(id, n)| id == owner && *n <= size) {
+                continue;
+            }
+            ancestors.push((owner.clone(), size));
+            let _scope = item
+                .scope
+                .with_type_arguments(item.generics, &ty.arguments)
+                .enter();
+            let mut children = Vec::new();
+            for field in &item.fields {
+                if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
+                    continue;
+                }
+                if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
+                    || type_aliases::copy_pattern(&field.ty)
+                        .is_ok_and(|ty| non_copy_field(&ty, &mut children))
+                {
+                    return Err(format!("standard Copy requires Copy fields in `{owner}`"));
+                }
+            }
+            pending.extend(children.into_iter().map(|child| (child, ancestors.clone())));
+        }
+        Ok(())
+    }
+}
+
+fn non_copy_field(ty: &Typ, pending: &mut Vec<CopyOwner>) -> bool {
+    let Typ::Named(name) = ty else { return false };
+    if let Some(owner) = CopyOwner::from_signature(name) {
+        pending.push(owner);
+        return false;
+    }
+    if matches!(
+        name.as_str(),
+        "#rust-source-signature:std:string:String" | crate::core_ir::source_types::PATH_BUF
+    ) {
+        return true;
+    }
+    let Some(fields) = crate::core_ir::tuples::fields(name) else {
+        return false;
+    };
+    let Some((_, Typ::Named(constructor))) = fields.first() else {
+        return false;
+    };
+    match constructor.as_str() {
+        "#rust-source-signature:std:vec:Vec"
+        | "#rust-source-signature:std:boxed:Box"
+        | "#rust-source-signature:ref-mut" => true,
+        kind if kind.starts_with("#rust-source-signature:array:")
+            || matches!(
+                kind,
+                "#rust-source-signature:std:option:Option"
+                    | "#rust-source-signature:std:result:Result"
+                    | "#rust-source-signature:tuple"
+            ) =>
+        {
+            fields[1..]
+                .iter()
+                .any(|(_, ty)| non_copy_field(ty, pending))
+        }
+        _ => false,
+    }
+}
+
+// Validate definite errors even when no caller ever requests a copy. Unknown
+// paths and unsupported signatures still cannot supply an ownership proof.
+pub(super) fn validate_copy_clone_impl(
+    implementation: &syn::ItemImpl,
+    obligations: &mut CopyObligations<'_>,
+) -> Result<(), String> {
+    use type_aliases::Presence;
+    let Some((None, path, _)) = &implementation.trait_ else {
+        return Ok(());
+    };
+    let Some(frame) = type_aliases::current() else {
+        return Ok(());
+    };
+    if !frame.source_is_active()
+        || type_aliases::attrs_presence(&implementation.attrs) != Presence::Active
+    {
+        return Ok(());
+    }
+    for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+        let standard = frame.standard_trait(path, module, name);
+        if standard == Some(false) {
+            continue;
+        }
+        let Ok(signature) = type_aliases::copy_pattern(&implementation.self_ty) else {
+            obligations.unresolved_owners.insert(name);
+            continue;
+        };
+        if standard.is_none() {
+            if let Typ::Named(ty) = signature {
+                obligations.possible_owner(&ty, name);
+            }
+            continue;
+        }
+        if implementation.unsafety.is_some() {
+            return Err(format!("unsafe impl of safe standard trait `{name}`"));
+        }
+        let mut has_clone = false;
+        for item in &implementation.items {
+            if matches!(item, syn::ImplItem::Macro(_) | syn::ImplItem::Verbatim(_)) {
+                // An unexpanded member can still supply the required method.
+                has_clone = true;
+            }
+            let syn::ImplItem::Fn(f) = item else { continue };
+            let presence = type_aliases::attrs_presence(&f.attrs);
+            let is_clone = f.sig.ident.unraw() == "clone";
+            has_clone |= is_clone && presence != Presence::Inactive;
+            if presence != Presence::Active {
+                continue;
+            }
+            if name == "Copy" {
+                return Err("standard Copy has no methods".into());
+            }
+            if is_clone
+                && f.sig.inputs.iter().all(|arg| match arg {
+                    syn::FnArg::Receiver(r) => r.attrs.is_empty(),
+                    syn::FnArg::Typed(t) => t.attrs.is_empty(),
+                })
+                && (f.sig.unsafety.is_some()
+                    || f.sig.asyncness.is_some()
+                    || f.sig.constness.is_some()
+                    || f.sig.abi.is_some()
+                    || f.sig.variadic.is_some()
+                    || !matches!(f.vis, syn::Visibility::Inherited)
+                    || f.sig.generics.type_params().next().is_some()
+                    || f.sig.generics.const_params().next().is_some()
+                    || f.sig.inputs.len() != 1
+                    || f.sig.receiver().is_none_or(|r| match r.ty.as_ref() {
+                        syn::Type::Reference(reference) => {
+                            reference.mutability.is_some()
+                                || reference
+                                    .lifetime
+                                    .as_ref()
+                                    .is_some_and(|lt| lt.ident == "static")
+                                || clone_type_mismatch(&implementation.self_ty, &reference.elem)
+                        }
+                        _ => true,
+                    })
+                    || matches!(f.sig.output, syn::ReturnType::Default)
+                    || matches!(&f.sig.output, syn::ReturnType::Type(_, result)
+                        if clone_type_mismatch(&implementation.self_ty, result)))
+            {
+                return Err(
+                    "invalid standard Clone signature: expected safe fn clone(&self) -> Self"
+                        .into(),
+                );
+            }
+        }
+        if name == "Clone" && !has_clone {
+            return Err("standard Clone requires a clone method".into());
+        }
+        if let Typ::Named(ty) = signature
+            && let Some(owner) = CopyOwner::from_signature(&ty)
+        {
+            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
+            {
+                // Bounds on generic impls can defer a diagnostic, never prove a copy.
+                obligations.possible_impls.push((owner, name));
+            } else if name == "Copy" {
+                obligations.copies.push(owner);
+            } else {
+                obligations.clones.insert(owner);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copying a fieldless enum reads its discriminant, never its `clone` method.
+/// Carry the proof as a private operation on this exact nominal owner so it
+/// follows module qualification and cannot leak to a namesake in another file.
+pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> {
+    use type_aliases::Presence;
+    let frame = type_aliases::current()?;
+    if !frame.source_is_active()
+        || !frame.implicit_prelude()
+        || !item.generics.params.is_empty()
+        || item.generics.where_clause.is_some()
+        || type_aliases::attrs_presence(&item.attrs) != Presence::Active
+        || item.variants.iter().any(|v| {
+            type_aliases::attrs_presence(&v.attrs) != Presence::Inactive
+                && !matches!(v.fields, syn::Fields::Unit)
+        })
+    {
+        return None;
+    }
+    let owner = &item.ident;
+    let mut proofs = HashSet::new();
+    let mut attrs: Vec<_> = item.attrs.iter().map(|attr| attr.meta.clone()).collect();
+    while let Some(meta) = attrs.pop() {
+        let syn::Meta::List(attr) = meta else {
+            continue;
+        };
+        if attr.path.is_ident("derive") {
+            for path in attr.parse_args_with(DeriveList::parse_terminated).ok()? {
+                if !proofs.insert(compact_rust_tokens(&path)) {
+                    return None;
+                }
+            }
+        } else if attr.path.is_ident("cfg_attr") {
+            let arguments = type_aliases::meta_arguments(&attr)?;
+            let (condition, applied) = arguments.split_first()?;
+            match type_aliases::cfg_predicate(condition) {
+                Presence::Active => attrs.extend_from_slice(applied),
+                Presence::Inactive => {}
+                Presence::Conditional => return None,
+            }
+        }
+    }
+    // A trait declaration is in the type namespace and cannot shadow a
+    // derive. An import, unlike a local trait, can supply a different macro.
+    let mut imports = HashMap::new();
+    for source in &file.items {
+        let presence = type_aliases::item_presence(source);
+        if presence == Presence::Inactive {
+            continue;
+        }
+        if let syn::Item::Use(value) = source
+            && (presence != Presence::Active
+                || imports::import_leaves(
+                    &value.tree,
+                    &[],
+                    value.leading_colon.is_some(),
+                    &mut imports,
+                ))
+        {
+            return None;
+        }
+        let syn::Item::Impl(implementation) = source else {
+            continue;
+        };
+        let Some((None, path, _)) = &implementation.trait_ else {
+            continue;
+        };
+        if !matches!(implementation.self_ty.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && ty.path.is_ident(owner))
+        {
+            continue;
+        }
+        for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+            let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
+            if !prelude && !unary_methods::standard_trait(path, file, module, name) {
+                continue;
+            }
+            if presence != Presence::Active
+                || implementation.unsafety.is_some()
+                || implementation.defaultness.is_some()
+                || !implementation.generics.params.is_empty()
+                || implementation.generics.where_clause.is_some()
+                || !proofs.insert(name.into())
+                || (name == "Copy" && !implementation.items.is_empty())
+            {
+                return None;
+            }
+            if name == "Clone" {
+                let [syn::ImplItem::Fn(f)] = implementation.items.as_slice() else {
+                    return None;
+                };
+                let syn::ReturnType::Type(_, result) = &f.sig.output else {
+                    return None;
+                };
+                let receiver = f.sig.receiver()?;
+                let (_, lifetime) = receiver.reference.as_ref()?;
+                let mut params = f.sig.generics.params.iter();
+                let late_bound = match (lifetime, params.next()) {
+                    (None, None) => true,
+                    (Some(lt), None) => lt.ident == "_",
+                    (Some(lt), Some(syn::GenericParam::Lifetime(param))) => {
+                        param.lifetime == *lt && param.bounds.is_empty() && params.next().is_none()
+                    }
+                    _ => false,
+                };
+                if f.sig.ident != "clone"
+                    || !matches!(f.vis, syn::Visibility::Inherited)
+                    || f.defaultness.is_some()
+                    || f.sig.constness.is_some()
+                    || f.sig.asyncness.is_some()
+                    || f.sig.unsafety.is_some()
+                    || f.sig.abi.is_some()
+                    || f.sig.variadic.is_some()
+                    || !late_bound
+                    || f.sig.generics.where_clause.is_some()
+                    || f.sig.inputs.len() != 1
+                    || receiver.colon_token.is_some()
+                    || type_aliases::attrs_presence(&receiver.attrs) != Presence::Active
+                    || receiver.mutability.is_some()
+                    || !matches!(result.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && (ty.path.is_ident(owner) || ty.path.is_ident("Self")))
+                    || type_aliases::attrs_presence(&f.attrs) != Presence::Active
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if !proofs.contains("Copy")
+        || !proofs.contains("Clone")
+        || imports
+            .keys()
+            .any(|name| matches!(name.trim_start_matches("r#"), "Copy" | "Clone" | "derive"))
+    {
+        return None;
+    }
+    Some(Decl::Function {
+        name: format!("{owner}::{}", crate::core_ir::rust_references::COPY_ENUM),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: owner.to_string(),
+            fields: vec![(
+                "__discriminant".into(),
+                Expr::Field {
+                    base: Box::new(Expr::Ident("self".into())),
+                    name: "__discriminant".into(),
+                },
+            )],
+        }))],
+        type_params: vec![],
+    })
+}
+
+pub(super) fn enum_clone(
+    item: &syn::ItemEnum,
+    file: &syn::File,
+    providers: &std::cell::OnceCell<CloneProviders>,
+) -> Option<Decl> {
+    let frame = type_aliases::current()?;
+    if !item.generics.params.is_empty()
+        || item.generics.where_clause.is_some()
+        || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
+        || !builtin_clone(item, file, &frame)
+    {
+        return None;
+    }
+    let owner = &item.ident;
+    let providers = providers.get_or_init(|| {
+        let mut providers = CloneProviders::default();
+        providers.visit_file(file);
+        providers
+    });
+    if providers.incomplete || providers.inherent.contains(&owner.unraw().to_string()) {
+        return None;
+    }
+    let field = |name| Expr::Field {
+        base: Box::new(Expr::Ident("self".into())),
+        name,
+    };
+    let mut body = Vec::new();
+    for (tag, variant) in variants(item).ok()? {
+        let member = &variant.ident;
+        let args = match &variant.fields {
+            syn::Fields::Unit => vec![],
+            syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let value = fields.unnamed.first()?;
+                if !value.attrs.is_empty()
+                    || !frame.unshadowed_root_name("i64")
+                    || !matches!(&value.ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("i64"))
+                {
+                    return None;
+                }
+                vec![field(format!("{member}_0"))]
+            }
+            _ => return None,
+        };
+        body.push(Stmt::If {
+            cond: equals(field("__discriminant".into()), tag as i64),
+            then_body: vec![Stmt::Return(Some(call(
+                &format!("{owner}::{member}"),
+                args,
+            )))],
+            else_body: vec![],
+        });
+    }
+    if body.is_empty() {
+        return None;
+    }
+    body.push(Stmt::Expr(unreachable()));
+    // Distinct from a handwritten `impl Clone`, so normal provider resolution
+    // sees and refuses both rather than coalescing them by symbol.
+    Some(Decl::Function {
+        name: format!("{owner}::#derive-Clone::clone"),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body,
+        type_params: vec![],
+    })
+}
+
 /// Expand `clap::Subcommand` on an enum. Other derives on it are left alone.
 pub(super) fn expand_enum(
     item: &syn::ItemEnum,
@@ -205,13 +948,9 @@ pub(super) fn expand_enum(
     {
         return;
     }
-    let enums = enum_items(items);
-    let library = library_enums(base_dir);
     let consts = string_consts(items);
     let expansion = Expansion {
-        enums: &enums,
         consts: &consts,
-        library: &library,
         base_dir,
     };
     let name = item.ident.to_string();
@@ -282,41 +1021,29 @@ fn equals(lhs: Expr, rhs: i64) -> Expr {
 }
 
 /// Resolve derives once, in the declaring module rather than the caller's scope.
-struct DeclaredEnum<'a> {
-    item: &'a syn::ItemEnum,
+pub(super) struct DeclaredEnum {
+    pub(super) item: syn::ItemEnum,
     derives: Vec<&'static OwnedMacro>,
 }
 
-fn enum_items(items: &[syn::Item]) -> HashMap<String, DeclaredEnum<'_>> {
+pub(super) fn enum_items(items: &[syn::Item]) -> HashMap<String, Rc<DeclaredEnum>> {
     let mut enums = HashMap::new();
-    collect_enums(items, &mut enums);
-    enums
-}
-
-fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, DeclaredEnum<'a>>) {
-    let scope = ClapImports::of(items);
+    let mut scope = None;
     for item in items {
-        // An enum that is not compiled is not declared. One whose presence
-        // depends on a predicate the front end cannot decide is kept, and
-        // the expansion refuses it when a field asks for it.
-        if type_aliases::item_presence(item) == type_aliases::Presence::Inactive {
-            continue;
-        }
-        match item {
-            syn::Item::Enum(item) => {
-                enums.entry(item.ident.to_string()).or_insert(DeclaredEnum {
-                    item,
-                    derives: owned(&item.attrs, &scope),
-                });
-            }
-            syn::Item::Mod(module) => {
-                if let Some((_, items)) = &module.content {
-                    collect_enums(items, enums);
-                }
-            }
-            _ => {}
+        if let syn::Item::Enum(item) = item
+            && type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Inactive
+        {
+            let imports = scope.get_or_insert_with(|| ClapImports::of(items));
+            enums.insert(
+                item.ident.to_string(),
+                Rc::new(DeclaredEnum {
+                    item: item.clone(),
+                    derives: owned(&item.attrs, imports),
+                }),
+            );
         }
     }
+    enums
 }
 
 /// The string constants a file declares, by name.
@@ -366,45 +1093,6 @@ fn value_variants(item: &syn::ItemEnum) -> Result<Vec<(usize, String)>, String> 
     Ok(values)
 }
 
-/// The enums of the package's library that derive `ValueEnum`, each with the
-/// variants it offers as values. A command line may name them by value without
-/// declaring them in its own file.
-fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
-    let mut enums = HashMap::new();
-    let Some(directory) = crate::cargo_linker::find_crate_dir(base_dir) else {
-        return enums;
-    };
-    let Ok(source) = std::fs::read_to_string(directory.join("src").join("lib.rs")) else {
-        return enums;
-    };
-    let Ok(mut file) = syn::parse_file(&source) else {
-        return enums;
-    };
-    let source_directory = directory.join("src");
-    if load_source_modules(
-        &mut file.items,
-        &source_directory,
-        &source_directory,
-        &mut HashSet::new(),
-        0,
-    )
-    .is_err()
-    {
-        return enums;
-    }
-    for (name, declared) in enum_items(&file.items) {
-        if declared
-            .derives
-            .iter()
-            .any(|macro_| macro_.path == "clap::ValueEnum")
-            && let Ok(values) = value_variants(declared.item)
-        {
-            enums.insert(name, values);
-        }
-    }
-    enums
-}
-
 /// What a field holds.
 #[derive(Clone)]
 enum Shape {
@@ -416,8 +1104,7 @@ enum Shape {
     Float(crate::core_ir::rust_floats::Kind),
     Optional(Box<Shape>),
     Multiple(Box<Shape>),
-    /// A type named by a path, which `value_enum` or `#[command(subcommand)]`
-    /// turns into an enum of this file.
+    /// The resolved source identity, including its declaring modules.
     Named(String),
 }
 
@@ -426,6 +1113,13 @@ impl Shape {
         let syn::Type::Path(path) = ty else {
             return Err(format!("`{}`", type_name(ty)));
         };
+        let resolved = path_type_name(ty);
+        if let Some(name) = resolved
+            .as_ref()
+            .filter(|name| type_aliases::enum_declaration(name).is_some())
+        {
+            return Ok(Shape::Named(name.clone()));
+        }
         let Some(segment) = (path.qself.is_none()
             && path.path.leading_colon.is_none()
             && path.path.segments.len() == 1)
@@ -457,7 +1151,9 @@ impl Shape {
             )),
             "Option" => single(Shape::Optional),
             "Vec" => single(Shape::Multiple),
-            other => Ok(Shape::Named(other.to_string())),
+            _ => resolved
+                .map(Shape::Named)
+                .ok_or_else(|| format!("`{}`", type_name(ty))),
         }
     }
 }
@@ -683,13 +1379,24 @@ fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
     }
 }
 
-/// The name a path type ends with.
+/// Resolve in the field's source scope, before looking up its derive.
 fn path_type_name(ty: &syn::Type) -> Option<String> {
     let syn::Type::Path(path) = ty else {
         return None;
     };
-    let segment = path.path.segments.last()?;
-    (segment.arguments.is_none() && path.qself.is_none()).then(|| segment.ident.to_string())
+    if path.qself.is_some() || !path.path.segments.last()?.arguments.is_none() {
+        return None;
+    }
+    if let Ok(Some(Typ::Named(name))) = type_aliases::resolve(&path.path) {
+        return Some(name);
+    }
+    // Preserve the specific refusal for a cfg-dependent local declaration.
+    let mut module = type_aliases::current_module_path()?;
+    module.push(path.path.get_ident()?.to_string());
+    let name = module.join("::");
+    let (_, declared) = type_aliases::enum_declaration(&name)?;
+    (type_aliases::attrs_presence(&declared.item.attrs) == type_aliases::Presence::Conditional)
+        .then_some(name)
 }
 
 /// The active variants of an enum, each with its discriminant.
@@ -723,13 +1430,17 @@ fn variants(item: &syn::ItemEnum) -> Result<Vec<(usize, &syn::Variant)>, String>
 /// discriminant, its own fields set and every other field left at zero.
 fn variant_value(
     item: &syn::ItemEnum,
+    name: &str,
     index: usize,
     fields: &[(&str, Expr)],
-    enums: &HashMap<String, DeclaredEnum<'_>>,
+    visiting: &mut HashSet<String>,
 ) -> Result<Expr, String> {
+    if !visiting.insert(name.to_string()) {
+        return Err(format!("recursive enum `{name}` has no zero value"));
+    }
     let mut values = vec![("__discriminant".to_string(), Expr::IntLit(index as i64))];
     for (position, variant) in variants(item)? {
-        for (field, typ) in variant_fields(variant) {
+        for (field, typ) in enums::variant_fields(variant) {
             let active = if position == index {
                 fields
                     .iter()
@@ -741,31 +1452,20 @@ fn variant_value(
                 format!("{}_{}", variant.ident, field),
                 match active {
                     Some(value) => value,
-                    None => zero(&typ, enums)?,
+                    None => zero(&typ, visiting)?,
                 },
             ));
         }
     }
+    visiting.remove(name);
     Ok(Expr::StructInit {
-        name: item.ident.to_string(),
+        name: name.to_string(),
         fields: values,
     })
 }
 
-/// The named fields of a variant with their lowered types.
-fn variant_fields(variant: &syn::Variant) -> Vec<(String, Typ)> {
-    let syn::Fields::Named(fields) = &variant.fields else {
-        return Vec::new();
-    };
-    fields
-        .named
-        .iter()
-        .map(|field| (field_name(field), map_type(&field.ty)))
-        .collect()
-}
-
 /// A field of an inactive variant keeps a zero value of its type.
-fn zero(typ: &Typ, enums: &HashMap<String, DeclaredEnum<'_>>) -> Result<Expr, String> {
+fn zero(typ: &Typ, visiting: &mut HashSet<String>) -> Result<Expr, String> {
     let unknown = || format!("a field of type `{typ:?}` has no zero value");
     Ok(match typ {
         Typ::Bool => Expr::BoolLit(false),
@@ -785,11 +1485,12 @@ fn zero(typ: &Typ, enums: &HashMap<String, DeclaredEnum<'_>>) -> Result<Expr, St
                     name: name.clone(),
                     fields: vec![
                         ("tag".to_string(), Expr::BoolLit(false)),
-                        ("value".to_string(), zero(&payload, enums)?),
+                        ("value".to_string(), zero(&payload, visiting)?),
                     ],
                 }
-            } else if let Some(declared) = enums.get(name) {
-                variant_value(declared.item, 0, &[], enums)?
+            } else if let Some((frame, declared)) = type_aliases::enum_declaration(name) {
+                let _scope = frame.enter();
+                variant_value(&declared.item, name, 0, &[], visiting)?
             } else {
                 return Err(unknown());
             }
@@ -799,9 +1500,7 @@ fn zero(typ: &Typ, enums: &HashMap<String, DeclaredEnum<'_>>) -> Result<Expr, St
 }
 
 struct Expansion<'a> {
-    enums: &'a HashMap<String, DeclaredEnum<'a>>,
     consts: &'a HashMap<String, String>,
-    library: &'a HashMap<String, Vec<(usize, String)>>,
     base_dir: &'a Path,
 }
 
@@ -908,14 +1607,15 @@ impl Expansion<'_> {
                 "the field must name an enum",
             )
         })?;
-        let declared = self.enums.get(&name).ok_or_else(|| {
+        let (frame, declared) = type_aliases::enum_declaration(&name).ok_or_else(|| {
             Self::refuse(
                 "clap::Subcommand",
                 &name,
                 "the enum must be declared in the same file",
             )
         })?;
-        let item = declared.item;
+        let _scope = frame.enter();
+        let item = &declared.item;
         if type_aliases::attrs_presence(&item.attrs) == type_aliases::Presence::Conditional {
             return Err(Self::refuse(
                 "clap::Subcommand",
@@ -1221,8 +1921,8 @@ impl Expansion<'_> {
 
     /// The variants an enum offers as values, by discriminant and name.
     fn enum_values(&self, name: &str) -> Result<Vec<(usize, String)>, String> {
-        match self.enums.get(name) {
-            Some(declared)
+        match type_aliases::enum_declaration(name) {
+            Some((_, declared))
                 if type_aliases::attrs_presence(&declared.item.attrs)
                     == type_aliases::Presence::Conditional =>
             {
@@ -1232,17 +1932,17 @@ impl Expansion<'_> {
                     "the enum depends on cfg predicates that are not decided",
                 ))
             }
-            Some(declared)
+            Some((_, declared))
                 if declared
                     .derives
                     .iter()
                     .any(|macro_| macro_.path == "clap::ValueEnum") =>
             {
-                value_variants(declared.item)
+                value_variants(&declared.item)
             }
-            _ => self.library.get(name).cloned().ok_or_else(|| {
-                format!("`{name}` must derive `ValueEnum` in this file or in the package's library")
-            }),
+            _ => Err(format!(
+                "`{name}` must derive `ValueEnum` in this file or in the package's library"
+            )),
         }
     }
 
@@ -1382,7 +2082,7 @@ impl Expansion<'_> {
                         Some(Typ::Int),
                         call("clap-enum-index", vec![Expr::Ident(own.into()), id()]),
                     ));
-                    Ok(self.enum_value(name, &kind, &positions))
+                    self.enum_value(name, &kind, &positions)
                 }
                 _ => Err(Self::refuse(
                     "clap::Parser",
@@ -1424,35 +2124,35 @@ impl Expansion<'_> {
 
     /// A value of a `ValueEnum` enum, chosen by the index of its value among
     /// `positions`, the discriminants of the variants it offers.
-    fn enum_value(&self, enum_name: &str, kind: &str, positions: &[usize]) -> Expr {
-        let item = self.enums.get(enum_name).map(|declared| declared.item);
-        let variant = |position: &usize| match item {
-            Some(item) => variant_value(item, *position, &[], self.enums).ok(),
-            // An enum of another file offers unit variants only.
-            None => Some(Expr::StructInit {
-                name: enum_name.to_string(),
-                fields: vec![("__discriminant".into(), Expr::IntLit(*position as i64))],
-            }),
+    fn enum_value(&self, enum_name: &str, kind: &str, positions: &[usize]) -> Result<Expr, String> {
+        let (frame, declared) = type_aliases::enum_declaration(enum_name)
+            .ok_or_else(|| format!("unresolved enum `{enum_name}`"))?;
+        let _scope = frame.enter();
+        let variant = |position: &usize| {
+            variant_value(
+                &declared.item,
+                enum_name,
+                *position,
+                &[],
+                &mut HashSet::new(),
+            )
         };
         let Some((last, earlier)) = positions.split_last() else {
-            return unreachable();
+            return Err(format!("`{enum_name}` has no selectable variant"));
         };
         // The last variant answers an index outside the variants. Matching
         // admits only a value of the variants, so a value that was given
         // always selects its own variant, and every branch has the enum's
         // type.
-        let mut value = variant(last).unwrap_or_else(unreachable);
+        let mut value = variant(last)?;
         for (index, position) in earlier.iter().enumerate().rev() {
-            let Some(variant) = variant(position) else {
-                break;
-            };
             value = Expr::Conditional {
                 cond: Box::new(equals(Expr::Ident(kind.into()), index as i64)),
-                then_expr: Box::new(variant),
+                then_expr: Box::new(variant(position)?),
                 else_expr: Box::new(value),
             };
         }
-        value
+        Ok(value)
     }
 
     /// The body of `E::__in_clap_from`: the value of the variant that the
@@ -1494,7 +2194,13 @@ impl Expansion<'_> {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.clone()))
                 .collect();
-            let value = variant_value(item, position, &slots, self.enums)?;
+            let value = variant_value(
+                item,
+                &item.ident.to_string(),
+                position,
+                &slots,
+                &mut HashSet::new(),
+            )?;
             then.push(Stmt::Return(Some(value)));
             body.push(Stmt::If {
                 cond: equals(Expr::Ident(index.into()), position as i64),
@@ -1543,14 +2249,52 @@ mod tests {
     #[test]
     fn the_compilers_own_command_line_is_expanded() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
-        let module = crate::compiler::rust_front::parse_rust_artifact_source_with_dir(
-            &source,
-            "in-cli",
-            &root.join("src"),
+        let mut module = crate::cargo_linker::parse_crate_root_artifact(
+            &root.join("src/main.rs"),
+            root,
+            None,
+            crate::cargo_linker::CrateRoot::Primary,
         )
         .unwrap()
         .semantic;
+        let parser = "inauguration::parser_registry::ParserCli";
+        let parser_type = Typ::Named(parser.into());
+        let commands = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Struct { name, fields, .. } if name == "Commands" => Some(fields),
+                _ => None,
+            })
+            .unwrap();
+        for (slot, command) in [
+            ("Agent_parser", "tools::cmd_agent"),
+            ("Coverage_parser", "tools::cmd_coverage"),
+            ("Fix_parser", "tools::cmd_fix"),
+        ] {
+            assert!(
+                commands
+                    .iter()
+                    .any(|(field, typ)| field == slot && typ == &parser_type),
+                "{slot} lost the library's parser type"
+            );
+            assert!(module.decls.iter().any(|decl| matches!(decl,
+                Decl::Function { name, params, .. } if name == command && params.iter().any(|(param, typ)| param == "parser" && typ == &parser_type)
+            )), "{command} lost the library's parser type");
+        }
+        let mut constructors = 0;
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            if let Expr::StructInit { name, fields } = expr
+                && name.rsplit("::").next() == Some("ParserCli")
+            {
+                assert_eq!(name, parser);
+                constructors += 1;
+                assert!(fields.iter().any(|(field, value)| field == "Force_0" && matches!(value,
+                    Expr::StructInit { name, .. } if name == "inauguration::parser_registry::ParserId"
+                )), "{fields:?}");
+            }
+        });
+        assert!(constructors > 0);
         let functions = functions(&module);
         // `src/main/inuit.rs` declares the Inuit subcommand. Its enum is
         // expanded when that file is part of the source.
@@ -1578,7 +2322,7 @@ mod tests {
         assert_eq!(generated.len(), expected.len(), "{generated:?}");
         for (name, body) in generated {
             assert!(
-                !body.contains("unsupported:derive `"),
+                !body.contains("#rust-associated-type-proof:unsupported:"),
                 "{name} was refused: {body}"
             );
         }
@@ -1589,6 +2333,7 @@ mod tests {
             .unwrap();
         assert!(parse.contains("clap-matches"), "{parse}");
         assert!(parse.contains("Commands::__in_clap_from"), "{parse}");
+        assert!(parse.contains(r#"\"variants\":[\"auto\",\"in\",\"icore\"]"#));
         let version = format!("\\\"version\\\":\\\"{}\\\"", env!("CARGO_PKG_VERSION"));
         assert!(parse.contains(&version), "{parse}");
     }
@@ -1769,14 +2514,71 @@ mod tests {
         "#,
         )
         .unwrap();
-        let enums = enum_items(&file.items);
+        let _scope = type_aliases::Frame::root(type_aliases::Catalog::new(&file)).enter();
         for (name, expected) in [
-            ("Mode", true),
-            ("Foreign", false),
-            ("Missing", false),
-            ("Unimported", false),
+            ("child::Mode", true),
+            ("child::Foreign", false),
+            ("sibling::Missing", false),
+            ("sibling::Unimported", false),
         ] {
-            assert_eq!(!enums[name].derives.is_empty(), expected, "{name}");
+            let (_, declared) = type_aliases::enum_declaration(name).unwrap();
+            assert_eq!(!declared.derives.is_empty(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn local_value_enum_uses_its_owner_for_active_and_inactive_fields() {
+        for (import, ty) in [
+            ("use crate::registry::Mode;", "Mode"),
+            ("use crate::registry::Mode as Selection;", "Selection"),
+            ("", "crate::registry::Mode"),
+        ] {
+            let source = format!(
+                r#"
+                use clap::{{Parser, Subcommand}};
+                mod unrelated {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Wrong }} }}
+                mod registry {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Auto, #[value(skip)] Force(i64), Manual }} }}
+                {import}
+                #[derive(Parser)] struct Cli {{ #[command(subcommand)] action: Action }}
+                #[derive(Subcommand)] enum Action {{ List, Run {{ #[arg(long, value_enum)] mode: {ty} }} }}
+            "#
+            );
+            let module = super::super::parse_rust_source(&source).unwrap();
+            let generated: HashMap<_, _> = functions(&module).into_iter().collect();
+            let parse = &generated["Cli::parse"];
+            assert!(
+                parse.contains(r#"\"variants\":[\"auto\",\"manual\"]"#),
+                "{parse}"
+            );
+            let body = &generated["Action::__in_clap_from"];
+            // List needs one zero; Run offers both non-skipped variants.
+            assert_eq!(
+                body.matches(r#"StructInit { name: "registry::Mode""#)
+                    .count(),
+                3,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_value_enum_cannot_be_borrowed_by_leaf_name() {
+        for import in ["", "use crate::missing::Mode;", "use crate::private::Mode;"] {
+            let source = format!(
+                r#"
+                mod unrelated {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Wrong }} }}
+                mod private {{ #[derive(clap::ValueEnum)] enum Mode {{ Hidden }} }}
+                {import}
+                #[derive(clap::Parser)] struct Cli {{ #[arg(long, value_enum)] mode: Mode }}
+            "#
+            );
+            let module = super::super::parse_rust_source(&source).unwrap();
+            let generated: HashMap<_, _> = functions(&module).into_iter().collect();
+            let parse = &generated["Cli::parse"];
+            assert!(
+                parse.contains("unsupported:derive `clap::Parser`"),
+                "{import}: {parse}"
+            );
         }
     }
 
@@ -1821,22 +2623,6 @@ mod tests {
                 "{source}: {lowered:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_package_library_offers_its_value_enums() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let enums = library_enums(&root);
-        assert_eq!(
-            enums.get("ParserCli"),
-            Some(&vec![
-                (0, "auto".to_string()),
-                (1, "in".to_string()),
-                (2, "icore".to_string())
-            ]),
-            "{:?}",
-            enums.keys().collect::<Vec<_>>()
-        );
     }
 
     #[test]

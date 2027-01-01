@@ -1117,6 +1117,43 @@ fn main() -> Int {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn jit_keeps_signed_division_and_remainders_in_rust_loops() {
+    for divisor in [1_i64, 2, 7, 1 << 40, 2_147_483_647, i64::MAX] {
+        let module = crate::compiler::rust_front::parse_rust_source(&format!(
+            "fn step(mut x: i64, mut n: i64, rem: bool) -> i64 {{
+                let delta = 1;
+                while n > 0 {{
+                    if rem {{ x = x % {divisor}; }} else {{ x = x / {divisor}; }}
+                    n -= delta;
+                }}
+                return x;
+            }}
+            fn main() -> i64 {{ return step(17, 1, false); }}"
+        ))
+        .unwrap();
+        let lowered = lower_module(&module, "main", NativeLinkage::Executable).unwrap();
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut rt = crate::jit_runtime::JitRuntime::new();
+        rt.load(&lowered.code, &offsets, &lowered.relocations)
+            .unwrap();
+        for x in [i64::MIN, -divisor, -19, -1, 0, 19, divisor, i64::MAX] {
+            for (rem, expected) in [(0, x / divisor), (1, x % divisor)] {
+                assert_eq!(
+                    unsafe { rt.invoke("step", &[x, 1, rem]) },
+                    Some(expected),
+                    "x={x}, divisor={divisor}, rem={rem}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lowers_vec_iterator_contract() {
     let module = UnifiedModule {
         identity: Default::default(),
@@ -1448,8 +1485,12 @@ fn a_call_to_a_function_the_module_does_not_define_keeps_its_arguments() {
 fn c_program_calling(source: &str, program: &str) -> String {
     use crate::native_emit::NativeLinkage;
     let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-    let signatures =
-        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+    let signatures = crate::core_ir::float32::lower_module(
+        &mut module,
+        crate::parser_registry::ParserId::In,
+        cfg!(target_arch = "aarch64"),
+    )
+    .unwrap();
     let dir = temp_executable("c-call");
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("libcalled.a");
@@ -1503,7 +1544,12 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     let mut module = crate::in_lang_parse::parse_in_library_source(
         "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
     ).unwrap();
-    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let widths = crate::core_ir::float32::lower_module(
+        &mut module,
+        crate::parser_registry::ParserId::In,
+        true,
+    )
+    .unwrap();
     let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
     let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
     let instructions = |name: &str| {
@@ -1803,7 +1849,12 @@ fn a_ninth_float_or_a_ninth_argument_is_refused() {
     };
     let refuses = |source: &str, message: &str| {
         let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-        let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+        let signatures = crate::core_ir::float32::lower_module(
+            &mut module,
+            crate::parser_registry::ParserId::In,
+            true,
+        )
+        .unwrap();
         let _signatures = crate::core_ir::float32::SignatureGuard::lend(signatures);
         let error =
             lower_native_module(&module, "main", NativeLinkage::StaticLib).expect_err(source);
@@ -2734,6 +2785,191 @@ fn build_inrt_call_module(target: &str, args: Vec<Expr>, ret: Typ) -> UnifiedMod
             }))],
             type_params: vec![],
         }],
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn rust_slice_join_preserves_bytes_and_evaluation_order() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE};
+    let call = |name: &str, args| Expr::Call {
+        callee: Box::new(Expr::Ident(name.into())),
+        args,
+    };
+    for (end, spill, expected) in [(1, false, ""), (2, true, "π\0"), (4, false, "π\0☃\0☃\0雪")]
+    {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "var trace:Int=0;
+             fn start()->Int{trace=trace*10+1;return 1;}
+             fn sep()->String{trace=trace*10+2;return \"☃\0\";}
+             fn joined(parts:[String])->Bool{return false;}
+             fn main()->Int{let a:[String]=[\"skip\",\"π\0\",\"\",\"雪\",\"skip\"];
+             if joined(a) && trace==12{return 42;}return 7;}",
+        )
+        .unwrap();
+        for decl in &mut module.decls {
+            if let Decl::Function { name, body, .. } = decl
+                && name == "joined"
+            {
+                let mut slice = call(
+                    SLICE,
+                    vec![
+                        Expr::Ident("parts".into()),
+                        call("start", vec![]),
+                        Expr::IntLit(end),
+                    ],
+                );
+                body.clear();
+                if spill {
+                    body.push(Stmt::Let(
+                        "view".into(),
+                        Some(Typ::Array(Box::new(Typ::String))),
+                        slice,
+                    ));
+                    slice = Expr::Ident("view".into());
+                }
+                body.push(Stmt::Return(Some(Expr::Binary {
+                    op: "==".into(),
+                    lhs: Box::new(call(JOIN_STRINGS, vec![slice, call("sep", vec![])])),
+                    rhs: Box::new(Expr::StringLit(expected.into())),
+                })));
+            }
+        }
+        let lowered = lower_module(&module, "main", NativeLinkage::Executable).unwrap();
+        assert!(lowered.degradations.is_empty());
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut runtime = crate::jit_runtime::JitRuntime::new();
+        runtime
+            .load_with_data_relocations(
+                &lowered.code,
+                &offsets,
+                &lowered.relocations,
+                &lowered.data,
+                &lowered.global_relocs,
+                &lowered.data_relocations,
+            )
+            .unwrap();
+        assert_eq!(
+            unsafe { runtime.invoke("main", &[]) }.unwrap(),
+            42,
+            "JIT end={end}"
+        );
+        let path = temp_executable("slice-join");
+        compile_native_executable_for_host(&module, "main", &path).unwrap();
+        let output = run_native_exe(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "native end={end}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_slice_join_refuses_invalid_arguments() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+    let slice = |item| Expr::Call {
+        callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+        args: vec![Expr::ArrayLit(vec![item]), Expr::IntLit(0)],
+    };
+    let text = Expr::StringLit("a".into());
+    for args in [
+        vec![],
+        vec![slice(Expr::IntLit(1)), text.clone()],
+        vec![slice(text.clone()), Expr::IntLit(1)],
+        vec![Expr::ArrayLit(vec![text.clone()]), text.clone()],
+    ] {
+        let module = build_inrt_call_module(JOIN_STRINGS, args, Typ::String);
+        assert!(lower_module(&module, "main", NativeLinkage::Executable).is_err());
+    }
+    let mut shadowed = build_inrt_call_module(
+        JOIN_STRINGS,
+        vec![slice(text.clone()), text.clone()],
+        Typ::String,
+    );
+    shadowed.decls.push(Decl::Function {
+        name: JOIN_STRINGS.into(),
+        params: vec![
+            ("parts".into(), Typ::Array(Box::new(Typ::String))),
+            ("sep".into(), Typ::String),
+        ],
+        ret: Typ::String,
+        body: vec![Stmt::Return(Some(text))],
+        type_params: vec![],
+    });
+    assert!(lower_module(&shadowed, "main", NativeLinkage::Executable).is_err());
+}
+
+#[test]
+fn rust_slice_calls_reject_shadowing_in_verification_and_both_lowerers() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+    use crate::core_ir_verifier::verify_for_entry;
+    use crate::native_emit::x86_64_lower;
+
+    let parts = Expr::Call {
+        callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+        args: vec![Expr::Ident("items".into()), Expr::IntLit(0)],
+    };
+    let mut valid = build_inrt_call_module(
+        JOIN_STRINGS,
+        vec![parts, Expr::StringLit(",".into())],
+        Typ::String,
+    );
+    let Decl::Function { body, .. } = &mut valid.decls[0] else {
+        unreachable!()
+    };
+    body.insert(
+        0,
+        Stmt::Let(
+            "items".into(),
+            Some(Typ::Array(Box::new(Typ::String))),
+            Expr::ArrayLit(vec![Expr::StringLit("a".into())]),
+        ),
+    );
+    assert!(verify_for_entry(&valid, "main").ok);
+    lower_module(&valid, "main", NativeLinkage::Executable).unwrap();
+    x86_64_lower::lower_module(&valid, "main").unwrap();
+
+    for marker in [SLICE_FROM, JOIN_STRINGS] {
+        let mut global = valid.clone();
+        global.decls.push(Decl::Global {
+            name: marker.into(),
+            typ: Typ::Int,
+            init: Some(Box::new(Expr::IntLit(1))),
+            mutable: true,
+            constant_value: false,
+        });
+        let mut param = valid.clone();
+        let Decl::Function { params, .. } = &mut param.decls[0] else {
+            unreachable!()
+        };
+        params.push((marker.into(), Typ::Int));
+        let mut local = valid.clone();
+        let Decl::Function { body, .. } = &mut local.decls[0] else {
+            unreachable!()
+        };
+        body.insert(0, Stmt::Let(marker.into(), Some(Typ::Int), Expr::IntLit(1)));
+        for module in [global, param, local] {
+            let report = verify_for_entry(&module, "main");
+            assert_eq!(
+                report.reason_code.as_deref(),
+                Some("invalid-slice"),
+                "{module:?}"
+            );
+            assert!(
+                lower_module(&module, "main", NativeLinkage::Executable).is_err(),
+                "{module:?}"
+            );
+            assert!(
+                x86_64_lower::lower_module(&module, "main").is_err(),
+                "{module:?}"
+            );
+        }
     }
 }
 
@@ -4119,7 +4355,8 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
         "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
     )
     .unwrap();
-    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    crate::core_ir::float32::lower_module(&mut module, crate::parser_registry::ParserId::In, true)
+        .unwrap();
     let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
         .expect("a word read through a pointer has the type of a word");
     assert!(lowered.exports.iter().any(|export| export.name == "take"));
@@ -4136,4 +4373,352 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
     )
     .expect("an archive for the Mac");
     assert!(artifact.bytes.starts_with(b"!<arch>\n"));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn shared_nested_field_of_indexed_record() {
+    use crate::core_ir::rust_references as refs;
+    let mut module = crate::in_lang_parse::parse_in_source(
+        r#"
+struct Inner { Int __discriminant; Int value }
+struct Outer { Int __discriminant; Inner child }
+fn read(child:Inner)->Int { return child.value; }
+fn main()->Int {
+    let a:Outer = Outer { __discriminant: 3, child: Inner { __discriminant: 5, value: 17 } };
+    let b:Outer = Outer { __discriminant: 7, child: Inner { __discriminant: 9, value: 42 } };
+    let rows:[Outer] = [a,b];
+    return read(rows[1].child);
+}
+"#,
+    )
+    .unwrap();
+    let Decl::Function { params, .. } = &mut module.decls[2] else {
+        panic!()
+    };
+    params[0].1 = refs::value_type(refs::SHARED_VALUE, Typ::Named("Inner".into())).unwrap();
+    let Decl::Function { body, .. } = &mut module.decls[3] else {
+        panic!()
+    };
+    let [setup @ .., Stmt::Return(Some(Expr::Call { args, .. }))] = body.as_mut_slice() else {
+        panic!()
+    };
+    // Interpret the projection with read inlined, before introducing the shared borrow.
+    let projection = Expr::Block {
+        body: setup.to_vec(),
+        result: Some(Box::new(Expr::Field {
+            base: Box::new(args[0].clone()),
+            name: "value".into(),
+        })),
+    };
+    let Some(Expr::IntLit(expected)) = crate::lower_core::evaluate_pure_constant(
+        &projection,
+        crate::integer_semantics::IntegerSemantics::Word64,
+    )
+    .unwrap() else {
+        panic!("expected a constant projection")
+    };
+    assert_eq!(expected, 42);
+    args[0] = Expr::Unary {
+        op: refs::SHARED_VALUE.into(),
+        expr: Box::new(args[0].clone()),
+    };
+    let path = temp_executable("indexed-record-borrow");
+    compile_native_executable(&module, "main", &path).unwrap();
+    let output = run_native_exe(&path);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        output.status.code().map(i64::from),
+        Some(expected),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn borrowed_nested_tagged_record_slices_lower_and_preserve_refusals() {
+    use crate::core_ir::rust_references;
+    use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
+
+    let shared_e =
+        rust_references::value_type(rust_references::SHARED_VALUE, Typ::Named("E".into())).unwrap();
+    let mutable_e =
+        rust_references::value_type(rust_references::MUTABLE_VALUE, Typ::Named("E".into()))
+            .unwrap();
+    let e2_struct = Decl::Struct {
+        name: "E2".into(),
+        fields: vec![
+            ("__discriminant".into(), Typ::Int),
+            ("V_0".into(), Typ::String),
+        ],
+        type_params: vec![],
+    };
+    let e_struct = Decl::Struct {
+        name: "E".into(),
+        fields: vec![
+            ("__discriminant".into(), Typ::Int),
+            ("U_0".into(), Typ::String),
+            ("F_0".into(), Typ::Named("E2".into())),
+        ],
+        type_params: vec![],
+    };
+    let make_e = |tag: i64, u: &str, inner_tag: i64, v: &str| Expr::StructInit {
+        name: "E".into(),
+        fields: vec![
+            ("__discriminant".into(), Expr::IntLit(tag)),
+            ("U_0".into(), Expr::StringLit(u.into())),
+            (
+                "F_0".into(),
+                Expr::StructInit {
+                    name: "E2".into(),
+                    fields: vec![
+                        ("__discriminant".into(), Expr::IntLit(inner_tag)),
+                        ("V_0".into(), Expr::StringLit(v.into())),
+                    ],
+                },
+            ),
+        ],
+    };
+
+    let read_module = UnifiedModule::new(vec![
+        e2_struct.clone(),
+        e_struct.clone(),
+        Decl::Function {
+            name: "project".into(),
+            params: vec![("item".into(), Typ::Array(Box::new(Typ::Named("E".into()))))],
+            ret: Typ::Int,
+            body: vec![
+                Stmt::Let(
+                    "borrowed".into(),
+                    Some(shared_e.clone()),
+                    Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(Expr::Index {
+                            base: Box::new(Expr::Ident("item".into())),
+                            index: Box::new(Expr::IntLit(0)),
+                        }),
+                    },
+                ),
+                Stmt::Return(Some(Expr::Binary {
+                    op: "+".into(),
+                    lhs: Box::new(Expr::Binary {
+                        op: "+".into(),
+                        lhs: Box::new(Expr::Field {
+                            base: Box::new(Expr::Ident("borrowed".into())),
+                            name: "__discriminant".into(),
+                        }),
+                        rhs: Box::new(Expr::Field {
+                            base: Box::new(Expr::Field {
+                                base: Box::new(Expr::Ident("borrowed".into())),
+                                name: "F_0".into(),
+                            }),
+                            name: "__discriminant".into(),
+                        }),
+                    }),
+                    rhs: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("str_len".into())),
+                        args: vec![Expr::Field {
+                            base: Box::new(Expr::Field {
+                                base: Box::new(Expr::Ident("borrowed".into())),
+                                name: "F_0".into(),
+                            }),
+                            name: "V_0".into(),
+                        }],
+                    }),
+                })),
+            ],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![
+                Stmt::Let(
+                    "v".into(),
+                    Some(Typ::Named("E".into())),
+                    make_e(1, "", 38, "two"),
+                ),
+                Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("project".into())),
+                    args: vec![Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(Expr::ArrayLit(vec![Expr::Ident("v".into())])),
+                    }],
+                })),
+            ],
+            type_params: vec![],
+        },
+    ]);
+    let lowered = lower_module(&read_module, "main", NativeLinkage::Executable)
+        .expect("borrowed nested tagged enum slice lowers on AArch64");
+    assert!(
+        lowered.degradations.is_empty(),
+        "valid borrowed nested tagged slice should not degrade: {:?}",
+        lowered.degradations
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut runtime = crate::jit_runtime::JitRuntime::new();
+        runtime
+            .load_with_data_relocations(
+                &lowered.code,
+                &offsets,
+                &lowered.relocations,
+                &lowered.data,
+                &lowered.global_relocs,
+                &lowered.data_relocations,
+            )
+            .expect("load ARM64 JIT");
+        assert_eq!(unsafe { runtime.invoke("main", &[]) }.unwrap(), 42);
+    }
+
+    // Global storage remains refused for nested tagged records.
+    let mut global_module = read_module.clone();
+    global_module.decls.push(Decl::Global {
+        name: "GLOBAL_E".into(),
+        typ: Typ::Array(Box::new(Typ::Named("E".into()))),
+        init: Some(Box::new(Expr::ArrayLit(vec![make_e(1, "", 0, "two")]))),
+        mutable: false,
+        constant_value: false,
+    });
+    assert!(lower_module(&global_module, "main", NativeLinkage::Executable).is_err());
+
+    // Returning a nested tagged record array remains refused.
+    let return_module = UnifiedModule::new(vec![
+        e2_struct.clone(),
+        e_struct.clone(),
+        Decl::Function {
+            name: "make".into(),
+            params: vec![],
+            ret: Typ::Array(Box::new(Typ::Named("E".into()))),
+            body: vec![Stmt::Return(Some(Expr::ArrayLit(vec![make_e(
+                1, "", 0, "two",
+            )])))],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident("array-len".into())),
+                args: vec![Expr::Call {
+                    callee: Box::new(Expr::Ident("make".into())),
+                    args: vec![],
+                }],
+            }))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&return_module, "make", NativeLinkage::Executable).is_err());
+    let degraded = lower_module(&return_module, "main", NativeLinkage::Executable)
+        .expect("helper return failure degrades from main");
+    assert!(
+        degraded.degradations.iter().any(|item| {
+            item.code == DEGRADATION_SKIPPED_FUNCTION && item.function == "make" && item.reachable
+        }),
+        "expected reachable skipped-function degradation for make: {:?}",
+        degraded.degradations
+    );
+
+    // Index writes, field writes, and mutable element borrows remain refused.
+    for (label, stmt) in [
+        (
+            "index write",
+            Stmt::IndexAssign {
+                base: Expr::Ident("item".into()),
+                index: Expr::IntLit(0),
+                value: make_e(0, "a", 0, ""),
+            },
+        ),
+        (
+            "field write",
+            Stmt::FieldAssign {
+                base: Expr::Index {
+                    base: Box::new(Expr::Ident("item".into())),
+                    index: Box::new(Expr::IntLit(0)),
+                },
+                name: "U_0".into(),
+                value: Expr::StringLit("x".into()),
+            },
+        ),
+        (
+            "mutable borrow",
+            Stmt::Let(
+                "mut_ref".into(),
+                Some(mutable_e),
+                Expr::Unary {
+                    op: rust_references::MUTABLE_VALUE.into(),
+                    expr: Box::new(Expr::Index {
+                        base: Box::new(Expr::Ident("item".into())),
+                        index: Box::new(Expr::IntLit(0)),
+                    }),
+                },
+            ),
+        ),
+    ] {
+        let mut write_module = read_module.clone();
+        if let Decl::Function { body, .. } = &mut write_module.decls[2] {
+            body.insert(0, stmt);
+        }
+        assert!(
+            lower_module(&write_module, "project", NativeLinkage::Executable).is_err(),
+            "{label} must stay refused"
+        );
+        let degraded = lower_module(&write_module, "main", NativeLinkage::Executable)
+            .expect("helper write failure degrades from main");
+        assert!(
+            degraded.degradations.iter().any(|item| {
+                item.code == DEGRADATION_SKIPPED_FUNCTION
+                    && item.function == "project"
+                    && item.reachable
+            }),
+            "{label} must degrade project from main: {:?}",
+            degraded.degradations
+        );
+    }
+
+    // Nested arrays and recursive tagged enums remain refused.
+    let nested_array = UnifiedModule::new(vec![
+        e2_struct,
+        e_struct,
+        Decl::Function {
+            name: "main".into(),
+            params: vec![(
+                "item".into(),
+                Typ::Array(Box::new(Typ::Array(Box::new(Typ::Named("E".into()))))),
+            )],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&nested_array, "main", NativeLinkage::Executable).is_err());
+
+    let recursive_enum = UnifiedModule::new(vec![
+        Decl::Struct {
+            name: "Rec".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("Next_0".into(), Typ::Named("Rec".into())),
+            ],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![(
+                "item".into(),
+                Typ::Array(Box::new(Typ::Named("Rec".into()))),
+            )],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&recursive_enum, "main", NativeLinkage::Executable).is_err());
 }

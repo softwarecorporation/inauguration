@@ -308,7 +308,8 @@ where
             let header = find_fn_body_open_brace(rest)
                 .map(|open| &rest[..open])
                 .unwrap_or(rest);
-            return parse_fn_header(header).ok().map(|(n, _, _)| n);
+            // A human signature can have unresolved parameters at this point.
+            return Some(trim(header.split('(').next()?).to_string());
         }
         return None;
     }
@@ -356,7 +357,8 @@ pub(crate) fn parallel_tasks_from_content(content: &str, region: usize) -> Vec<I
 }
 
 pub fn parse_in_surface_info(source: &str) -> Result<InSurfaceInfo, String> {
-    let items = super::lexer::split_top_level_items(source)?;
+    let normalized = super::lexer::normalize_with_headers(source)?;
+    let items = super::lexer::split_top_level_items(&normalized.text)?;
     parse_in_surface_info_with_items(&items)
 }
 

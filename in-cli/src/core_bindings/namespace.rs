@@ -23,36 +23,23 @@ pub(crate) fn qualify_module_decls(decls: &mut Vec<Decl>, module: &str) {
     crate::core_ir::tuples::project_declarations(decls, |decls| {
         for decl in decls {
             let associated = matches!(decl, Decl::Function { .. } | Decl::Global { .. });
-            let mut scope = match decl {
+            let scope = match decl {
                 Decl::Function { name, .. }
                 | Decl::Global { name, .. }
                 | Decl::Struct { name, .. }
                 | Decl::Class { name, .. }
                 | Decl::Interface { name, .. } => {
                     *name = qualified(name, module, root);
-                    name.rsplit_once("::")
-                        .map(|(scope, _)| scope.to_string())
-                        .unwrap_or_else(|| module.into())
+                    let scope = name.rsplit_once("::").map_or(module, |(scope, _)| scope);
+                    if associated {
+                        super::impl_module(scope, |owner| types.contains(owner))
+                    } else {
+                        scope
+                    }
+                    .to_owned()
                 }
                 _ => continue,
             };
-            // Flattened inherent and trait method symbols retain their owner's module.
-            if associated {
-                let mut owner = Some(scope.as_str());
-                let mut lexical = None;
-                while let Some(candidate) = owner {
-                    if types.contains(candidate) {
-                        lexical = candidate
-                            .rsplit_once("::")
-                            .map(|(module, _)| module.to_string());
-                        break;
-                    }
-                    owner = candidate.rsplit_once("::").map(|(parent, _)| parent);
-                }
-                if let Some(module) = lexical {
-                    scope = module;
-                }
-            }
             let mut candidates = HashSet::new();
             match decl {
                 Decl::Function { body, .. } => super::reserve_body(body, &mut candidates),
@@ -950,6 +937,43 @@ mod tests {
     }
 
     #[test]
+    fn generic_impl_keeps_local_calls_distinct_from_associated_functions() {
+        let source = r#"
+            mod child {
+                struct Module<'a> { text: &'a str }
+                impl Module<'_> {
+                    fn lower(n: i64) -> bool { n > 0 }
+                    fn expr(n: i64) -> i64 { let lower = |x: i64| x + 1; lower(n) }
+                    fn explicit(n: i64) -> bool { Self::lower(n) }
+                }
+            }
+        "#;
+        let mut module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        qualify_module_decls(&mut module.decls, "dep");
+        let owner = "dep::child::Module<'_>";
+        let body = |method: &str| {
+            module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Function { name, body, .. } if name == &format!("{owner}::{method}") => {
+                        Some(body.as_slice())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(
+            matches!(body("expr"), [Stmt::Let(local, ..), Stmt::Return(Some(Expr::Call { callee, .. }))]
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == local))
+        );
+        assert!(
+            matches!(body("explicit"), [Stmt::Return(Some(Expr::Call { callee, .. }))]
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == &format!("{owner}::lower")))
+        );
+    }
+
+    #[test]
     fn dependency_qualification_coalesces_structural_aliases_without_hiding_duplicates() {
         for shape in ["(String, Row)", "(Option<i64>, Row)"] {
             let qualified_shape = shape.replace("Row", "dep::Row");
@@ -999,6 +1023,39 @@ mod tests {
         );
         let report = crate::core_ir_verifier::verify_for_entry(&normalized, "dep::main");
         assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn qualified_trait_forwarding_selects_the_borrowed_implementation() {
+        let source = r#"
+            struct Row { n: i64 }
+            trait Read { fn read(&mut self) -> i64; }
+            impl Read for &Row { fn read(&mut self) -> i64 { self.n } }
+            impl Read for Row { fn read(&mut self) -> i64 { (&*self).read() } }
+            fn invalid(row: &Row) -> i64 { row.read() }
+        "#;
+        let mut artifact =
+            crate::compiler::rust_front::parse_rust_artifact_source(source, "dep").unwrap();
+        qualify_module_artifact(&mut artifact, "dep::io").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &artifact.semantic,
+        );
+        let mut calls = HashSet::new();
+        for decl in &module.decls {
+            if let Decl::Function { name, body, .. } = decl
+                && name == "dep::io::Row::Read::read"
+            {
+                super::super::reserve_body(body, &mut calls);
+            }
+        }
+        assert!(calls.contains("dep::io::&Row::Read::read"), "{calls:?}");
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
+        assert!(
+            !proofs.contains_key("dep::io::Row::Read::read"),
+            "{proofs:?}"
+        );
+        assert!(proofs["dep::io::invalid"].is_invalid());
     }
 
     #[test]

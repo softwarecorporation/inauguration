@@ -1,5 +1,5 @@
 //! Scoped source function-pointer validation. The parent owns all scope traversal.
-use super::{Facts, ResolvedInputs, TypeChecker};
+use super::{Facts, ResolvedInputs, TypeChecker, ValueContext};
 use crate::core_ir::{
     Expr, Typ,
     rust_callables::{self, Signature},
@@ -136,7 +136,7 @@ pub(super) fn generic_function_value_type(
 fn unsupported(reason: &str) -> ResolutionFailure {
     ResolutionFailure::Unsupported(reason.into())
 }
-fn agreement(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
+pub(super) fn agreement(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
     if let Some(failure) = type_proofs::prefer_failure(
         type_proofs::failure_in_type(expected),
         type_proofs::failure_in_type(actual),
@@ -356,6 +356,21 @@ pub(super) fn join(types: &[Option<Typ>]) -> Option<Typ> {
     Some(if identical { first.clone() } else { pointer })
 }
 
+// A discarded unit result needs no carrier, but only an exact, unborrowed
+// function item supplies a direct target. A signature alone is not evidence.
+pub(super) fn unit_item(typ: &Typ) -> Option<rust_callables::Item> {
+    let Typ::Named(name) = typ else { return None };
+    let item = rust_callables::decode_item(name)?;
+    let signature = &item.signature;
+    (signature.result == Typ::Void
+        && signature.ordinary_rust_form()
+        && signature.parameters.len() <= 2
+        && signature.parameters.iter().all(|typ| {
+            matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+        }))
+    .then_some(item)
+}
+
 fn supported(signature: &Signature, lower: bool) -> bool {
     signature.ordinary_rust_form()
         && signature.parameters.len() <= 2
@@ -521,7 +536,7 @@ fn operator_value(
 pub(super) fn finish(
     checker: &TypeChecker,
     expr: &mut Expr,
-    expected: Option<&Typ>,
+    context: ValueContext<'_>,
     facts: &Facts,
     env: &HashMap<String, Typ>,
     inputs: &ResolvedInputs<'_>,
@@ -572,13 +587,29 @@ pub(super) fn finish(
                     "incompatible Rust callable argument count".into(),
                 ));
             }
+            // Keep the local argument checks below, then replace only the
+            // callee. In particular, do not lower unit to an integer invoke.
+            let unit_target = if local
+                && word64
+                && matches!(context, ValueContext::DiscardedCall)
+                && callable.result == Typ::Void
+                && let Expr::Ident(name) = callee.as_ref()
+                && let Some(item) = env.get(name).and_then(unit_item)
+                && !env.contains_key(&item.identity)
+                && facts.callable_signatures.get(&item.identity) == Some(&callable)
+            {
+                Some(item.identity)
+            } else {
+                None
+            };
             // A call through a function value is owned only with a Word64
             // Int signature. Outside that domain it is refused below as
             // unsupported. Its arguments and result are then source types
             // with no runtime counterpart, so they are not compared with the
             // runtime types of the call: a difference there is not a fault in
             // the program. A fault an argument's own type carries still is.
-            let unowned = local && (!word64 || !supported(&callable, lower));
+            let unowned =
+                local && unit_target.is_none() && (!word64 || !supported(&callable, lower));
             for (index, expected) in callable.parameters.iter().enumerate() {
                 let argument = inputs
                     .arguments
@@ -629,7 +660,9 @@ pub(super) fn finish(
                     )),
                 );
             }
-            if local && lower && failure.is_none() {
+            if let Some(target) = unit_target {
+                **callee = Expr::Ident(target);
+            } else if local && lower && failure.is_none() {
                 let mut operands = Vec::with_capacity(args.len() + 1);
                 operands.push(*std::mem::replace(callee, Box::new(Expr::UnitLit)));
                 operands.append(args);
@@ -643,7 +676,7 @@ pub(super) fn finish(
             failure = Some(unsupported("malformed Rust callable signature"));
         }
     }
-    if let Some(expected) = expected {
+    if let ValueContext::Destination(Some(expected)) = context {
         // Only callable source edges are new validation obligations here.
         if !unowned_result
             && (callable_result || encoded(expected) || actual.as_ref().is_some_and(encoded))
@@ -670,7 +703,7 @@ pub(super) fn finish(
         *expr = Expr::Ident(failure.symbol());
         return Some(Some(failure.typ()));
     }
-    if let Some(expected @ Typ::Named(expected_name)) = expected
+    if let ValueContext::Destination(Some(expected @ Typ::Named(expected_name))) = context
         && rust_callables::decode(expected_name).is_some()
         && matches!(&actual, Some(Typ::Named(name)) if rust_callables::decode_item(name).is_some())
     {
@@ -883,7 +916,7 @@ mod tests {
         let result = finish(
             &checker,
             &mut expression,
-            Some(&integer("i64")),
+            ValueContext::Destination(Some(&integer("i64"))),
             &facts,
             &env,
             &ResolvedInputs {
@@ -922,7 +955,7 @@ mod tests {
         let result = finish(
             &checker,
             &mut expression,
-            None,
+            ValueContext::Expression(None),
             &facts,
             &env,
             &ResolvedInputs {
@@ -970,7 +1003,7 @@ mod tests {
             finish(
                 &checker,
                 &mut value,
-                Some(&pointer),
+                ValueContext::Destination(Some(&pointer)),
                 &facts,
                 &env,
                 &ResolvedInputs {
@@ -987,7 +1020,7 @@ mod tests {
             finish(
                 &checker,
                 &mut value,
-                None,
+                ValueContext::Expression(None),
                 &facts,
                 &env,
                 &ResolvedInputs {
@@ -1028,7 +1061,7 @@ mod tests {
         finish(
             &checker,
             &mut expression,
-            None,
+            ValueContext::Expression(None),
             &facts,
             &HashMap::new(),
             &ResolvedInputs::default(),
@@ -1059,7 +1092,7 @@ mod tests {
             let result = finish(
                 &checker,
                 &mut expression,
-                None,
+                ValueContext::Expression(None),
                 &facts,
                 &env,
                 &ResolvedInputs {
@@ -1087,7 +1120,7 @@ mod tests {
         let result = finish(
             &checker,
             &mut expression,
-            None,
+            ValueContext::Expression(None),
             &facts,
             &env,
             &ResolvedInputs {
@@ -1114,7 +1147,7 @@ mod tests {
             finish(
                 &checker,
                 &mut expression,
-                None,
+                ValueContext::Expression(None),
                 &facts,
                 &env,
                 &ResolvedInputs {

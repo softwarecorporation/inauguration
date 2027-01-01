@@ -56,22 +56,26 @@ pub fn get_manifest(crate_dir: &Path) -> Option<Arc<CargoManifest>> {
     Some(Arc::new(CargoManifest::parse(&content)))
 }
 
-/// Cached cargo metadata (avoids re-running `cargo metadata` every compile).
-static METADATA_CACHE: std::sync::LazyLock<
-    Mutex<HashMap<PathBuf, (Instant, Arc<serde_json::Value>)>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+struct CachedMetadata {
+    loaded: Instant,
+    manifest: Vec<u8>,
+    value: Arc<serde_json::Value>,
+}
+
+static METADATA_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, CachedMetadata>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(300); // 5 min
 
 fn get_cargo_metadata(project_dir: &Path) -> Option<Arc<serde_json::Value>> {
-    let key = project_dir.to_path_buf();
-
-    if let Ok(cache) = METADATA_CACHE.lock() {
-        if let Some((timestamp, value)) = cache.get(&key) {
-            if timestamp.elapsed() < METADATA_CACHE_TTL {
-                return Some(Arc::clone(value));
-            }
-        }
+    // A renamed or moved library changes the identities a binary may import.
+    let manifest = std::fs::read(project_dir.join("Cargo.toml")).ok()?;
+    if let Ok(cache) = METADATA_CACHE.lock()
+        && let Some(entry) = cache.get(project_dir)
+        && entry.loaded.elapsed() < METADATA_CACHE_TTL
+        && entry.manifest == manifest
+    {
+        return Some(Arc::clone(&entry.value));
     }
 
     let output = Command::new("cargo")
@@ -89,7 +93,14 @@ fn get_cargo_metadata(project_dir: &Path) -> Option<Arc<serde_json::Value>> {
     let metadata: Arc<serde_json::Value> = Arc::new(serde_json::from_slice(&output.stdout).ok()?);
 
     if let Ok(mut cache) = METADATA_CACHE.lock() {
-        cache.insert(key, (Instant::now(), Arc::clone(&metadata)));
+        cache.insert(
+            project_dir.to_path_buf(),
+            CachedMetadata {
+                loaded: Instant::now(),
+                manifest,
+                value: Arc::clone(&metadata),
+            },
+        );
     }
 
     Some(metadata)
@@ -149,23 +160,92 @@ pub(crate) fn compile_cargo_dependency_artifacts_for_target(
     modules
 }
 
+fn root_targets(metadata: &serde_json::Value) -> &[serde_json::Value] {
+    metadata["packages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|pkg| pkg["id"] == metadata["resolve"]["root"])
+        })
+        .and_then(|pkg| pkg["targets"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn library_target(metadata: &serde_json::Value) -> Option<(&str, &Path)> {
+    let target = root_targets(metadata).iter().find(|target| {
+        target["kind"].as_array().is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "dylib")))
+        })
+    })?;
+    Some((
+        target["name"].as_str()?,
+        Path::new(target["src_path"].as_str()?),
+    ))
+}
+
+/// Link under the same crate identity used by the binary's source catalog.
+pub(crate) fn crate_library_target(project_dir: &Path) -> Option<(String, PathBuf)> {
+    if let Some(metadata) = get_cargo_metadata(project_dir) {
+        let (name, path) = library_target(&metadata)?;
+        return Some((name.to_string(), path.to_path_buf()));
+    }
+    let path = find_crate_root(project_dir).ok()?;
+    let name = crate_package_name(project_dir)
+        .or_else(|| {
+            project_dir
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        })?
+        .replace('-', "_");
+    Some((name, path))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrateRoot {
+    Primary,
+    Linked,
+}
+
 pub(crate) fn parse_crate_root_artifact(
     path: &Path,
     project_dir: &Path,
     target: Option<&str>,
+    role: CrateRoot,
 ) -> Result<CompileArtifact, String> {
     let Some(metadata) = get_cargo_metadata(project_dir) else {
-        return rust_front::parse_rust_artifact(path);
+        return rust_front::parse_rust_crate_without_metadata(path, role);
     };
     let root = metadata["resolve"]["root"].as_str().unwrap_or("");
     let nodes = metadata["resolve"]["nodes"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let source = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut targets = root_targets(&metadata).iter().filter(|target| {
+        target["src_path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p) == source)
+    });
+    let binary = targets.clone().any(|target| target["kind"][0] == "bin");
+    // Targets can override their package's edition. A shared source must not
+    // borrow the prelude of a different target.
+    let edition = targets
+        .next()
+        .and_then(|target| target["edition"].as_str())
+        .filter(|_| targets.next().is_none());
     rust_front::parse_rust_artifact_with_cargo_cfg(
         path,
         &resolved_features(nodes, root),
         rust_target_cfg(target).as_deref(),
+        role,
+        edition,
+        (role == CrateRoot::Primary && binary)
+            .then(|| library_target(&metadata))
+            .flatten(),
     )
 }
 
@@ -331,7 +411,12 @@ fn compile_resolved_dependencies(
                     if let Ok(Ok(module)) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut artifact = rust_front::parse_rust_artifact_with_cargo_cfg(
-                                &lib_rs, &features, target_cfg,
+                                &lib_rs,
+                                &features,
+                                target_cfg,
+                                CrateRoot::Linked,
+                                None,
+                                None,
                             )?;
                             crate::core_bindings::qualify_module_artifact(
                                 &mut artifact,
@@ -645,6 +730,100 @@ mod tests {
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn cargo_binary_requires_one_visible_library_enum_for_types_and_clap() {
+        let temp = TempDirGuard::new();
+        fs::create_dir_all(temp.path.join("src")).unwrap();
+        fs::write(
+            temp.path.join("Cargo.toml"),
+            r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "run"
+path = "entry.rs"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            temp.path.join("src/lib.rs"),
+            r#"
+            #[cfg(target_os = "linux")]
+            pub mod public { #[derive(clap::ValueEnum)] pub enum Mode { Right } }
+            pub mod other { #[derive(clap::ValueEnum)] pub enum Mode { Wrong } }
+            mod hidden { #[derive(clap::ValueEnum)] pub enum Mode { Wrong } }
+            pub mod restricted { #[derive(clap::ValueEnum)] pub(crate) enum Mode { Wrong } }
+            #[cfg(windows)] pub mod disabled { #[derive(clap::ValueEnum)] pub enum Mode { Wrong } }
+        "#,
+        )
+        .unwrap();
+        let entry = temp.path.join("entry.rs");
+        let cases = [
+            ("valid", "use ::demo_app::public::Mode;"),
+            ("missing", "use demo_app::missing::Mode;"),
+            ("private_module", "use demo_app::hidden::Mode;"),
+            ("private_enum", "use demo_app::restricted::Mode;"),
+            ("inactive", "use demo_app::disabled::Mode;"),
+            (
+                "collision",
+                "use demo_app::public::Mode; use demo_app::other::Mode;",
+            ),
+            ("local", "use crate::demo_app::public::Mode;"),
+        ];
+        let mut source = String::from("fn main() {}\n");
+        for (module, import) in cases {
+            source.push_str(&format!(
+                r#"mod {module} {{
+                {import}
+                pub fn inspect(mode: Mode) {{}}
+                #[derive(clap::Parser)] struct Cli {{ #[arg(long, value_enum)] mode: Mode }}
+            }}"#
+            ));
+        }
+        fs::write(&entry, source).unwrap();
+        let module = parse_crate_root_artifact(
+            &entry,
+            &temp.path,
+            Some("x86_64-unknown-linux-gnu"),
+            CrateRoot::Primary,
+        )
+        .unwrap()
+        .semantic;
+        for (case, _) in cases {
+            let function = |suffix: &str| {
+                module
+                    .decls
+                    .iter()
+                    .find_map(|decl| match decl {
+                        Decl::Function {
+                            name, params, body, ..
+                        } if name == &format!("{case}::{suffix}") => Some((params, body)),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let typ = &function("inspect").0[0].1;
+            let parse = format!("{:?}", function("Cli::parse").1);
+            if case == "valid" {
+                assert_eq!(
+                    typ,
+                    &crate::core_ir::Typ::Named("demo_app::public::Mode".into())
+                );
+                assert!(parse.contains(r#"\"variants\":[\"right\"]"#), "{parse}");
+            } else {
+                assert!(
+                    crate::core_ir::type_proofs::failure_in_type(typ).is_some(),
+                    "{case}: {typ:?}"
+                );
+                assert!(
+                    parse.contains("unsupported:derive `clap::Parser`"),
+                    "{case}: {parse}"
+                );
+            }
         }
     }
 
@@ -1097,23 +1276,31 @@ direct_dep = { path = "direct_dep" }
         let manifest = temp.path.join("Cargo.toml");
         fs::write(
             &manifest,
-            "[package]\nname = \"first-package\"\n[lib]\npath = \"first.rs\"\n",
+            "[package]\nname = \"first-package\"\nversion = \"0.1.0\"\n[lib]\nname = \"first_lib\"\npath = \"first.rs\"\n",
         )?;
         assert_eq!(
             crate_package_name(&temp.path).as_deref(),
             Some("first-package")
         );
         assert_eq!(find_crate_root(&temp.path), Ok(first.clone()));
+        assert_eq!(
+            crate_library_target(&temp.path),
+            Some(("first_lib".into(), first.canonicalize()?))
+        );
 
         // Keep both source files so a stale cached library path still exists.
         fs::write(
             &manifest,
-            "[package]\nname = \"other-package\"\n[lib]\npath = \"second.rs\"\n",
+            "[package]\nname = \"other-package\"\nversion = \"0.1.0\"\n[lib]\nname = \"second_lib\"\npath = \"second.rs\"\n",
         )?;
         assert!(first.exists() && second.exists());
         assert_eq!(
             crate_package_name(&temp.path).as_deref(),
             Some("other-package")
+        );
+        assert_eq!(
+            crate_library_target(&temp.path),
+            Some(("second_lib".into(), second.canonicalize()?))
         );
         assert_eq!(find_crate_root(&temp.path), Ok(second));
         Ok(())

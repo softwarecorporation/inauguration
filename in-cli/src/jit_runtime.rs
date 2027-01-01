@@ -3012,8 +3012,12 @@ fn step(a: f32, b: f32) -> f32 {
         };
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
             let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
-            crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64"))
-                .unwrap();
+            crate::core_ir::float32::lower_module(
+                &mut module,
+                crate::parser_registry::ParserId::In,
+                cfg!(target_arch = "aarch64"),
+            )
+            .unwrap();
             // One runtime for the whole profile: each call is only an invocation.
             let runtime = runtime_for_module(&module, profile);
             for pattern in &patterns {
@@ -3047,7 +3051,12 @@ fn step(a: f32, b: f32) -> f32 {
             "fn direct(words: Int) -> Int {\n  let value: f32 = f32_from_bits(words[2])\n  return value.to_bits()\n}\nfn named(words: Int) -> Int {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value.to_bits()\n}\nfn main() -> Int { return 0 }\n",
         )
         .unwrap();
-        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+        crate::core_ir::float32::lower_module(
+            &mut module,
+            crate::parser_registry::ParserId::In,
+            cfg!(target_arch = "aarch64"),
+        )
+        .unwrap();
         let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
         // A fraction, a signed zero, a quiet NaN with a payload, the smallest
         // subnormal and the largest finite number.
@@ -3068,6 +3077,20 @@ fn step(a: f32, b: f32) -> f32 {
                 );
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn inferred_indexing_reads_and_writes_the_callers_words() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "update(words):\n  words[1] = 19\n  let first = words[0]\n  return first + words[1]\nfn main(p: Int) -> Int { return update(p); }",
+        )
+        .unwrap();
+        let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
+        let mut words = [23_i64, 99, 7];
+        let address = words.as_mut_ptr() as i64;
+        assert_eq!(unsafe { runtime.invoke("main", &[address]) }, Some(42));
+        assert_eq!(words, [23, 19, 7]);
     }
 
     #[test]
@@ -4607,7 +4630,7 @@ fn step(a: f32, b: f32) -> f32 {
             crate::native_emit::x86_64_lower::lower_native_module(&native, "main")
                 .err()
                 .unwrap()
-                .contains("vector clone requires the 64-bit JIT runtime")
+                .contains("Rust slices require hosted 64-bit sequence storage")
         );
         let declared = crate::compiler::rust_front::parse_rust_source("fn clone(items: Vec<i64>) -> Vec<i64> { return items; } fn main() -> i64 { let items: Vec<i64> = vec![42]; let copied: Vec<i64> = items.clone(); return copied[0]; }").unwrap();
         let declared =
@@ -4683,7 +4706,7 @@ fn step(a: f32, b: f32) -> f32 {
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn typed_vector_length_reads_the_live_header() {
         let mut sources = vec![
-            "fn len(items: Vec<i64>) -> i64 { return 42; } fn main() -> i64 { let items: Vec<i64> = vec![0]; return items.len(); }",
+            "fn len(_items: Vec<i64>) -> i64 { 41 } fn main() -> i64 { let items: Vec<i64> = vec![0]; items.len() as i64 + len(items) }",
             "fn main() -> i64 { let items: [i64;2] = [20,22]; return items.len()+40; }",
             "fn values() -> [i64;2] { return [20,22]; } fn main() -> i64 { return values().len()+40; }",
             "fn main() -> i64 { let items: Vec<i64> = vec![20,22]; return items.len()+40; }",
@@ -4743,7 +4766,7 @@ fn step(a: f32, b: f32) -> f32 {
     fn typed_sequence_empty_uses_length() {
         let mut sources = vec![
             "fn clone(items: Vec<i64>) -> Vec<i64> { return vec![20,22]; } fn main() -> i64 { let items: Vec<i64> = vec![0]; let copied: Vec<i64> = items.clone(); return copied[0]+copied[1]; }",
-            "fn is_empty(items: Vec<i64>) -> bool { return false; } fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() { return 0; } return 42; }",
+            "fn is_empty(_items: Vec<i64>) -> bool { false } fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() && !is_empty(items) {42} else {7} }",
             "fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() { return 42; } return 0; }",
             "fn main() -> i64 { let items: Vec<i64> = vec![1]; if items.is_empty() { return 0; } return 42; }",
             "fn values() -> Vec<i64> { return vec![]; } fn main() -> i64 { if values().is_empty() { return 42; } return 0; }",
@@ -4796,7 +4819,7 @@ fn step(a: f32, b: f32) -> f32 {
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn typed_string_length_and_empty_preserve_bytes() {
         let mut sources = vec![
-            "fn len(text: String) -> i64 { return 42; } fn main() -> i64 { let text: String = \"\"; return text.len(); }",
+            "fn len(_text: String) -> i64 { 40 } fn main() -> i64 { let text = String::from(\"é\"); text.len() as i64 + len(text) }",
             "fn accept(text: String) -> i64 { return text.len()+40; } fn main() -> i64 { return accept(\"hi\"); }",
             "struct Bag { text: String } fn main() -> i64 { let bag: Bag = Bag { text: \"hi\" }; return bag.text.len()+40; }",
             "fn main() -> i64 { let text: String = \"hi\"; return text.len()+40; }",
@@ -4806,7 +4829,7 @@ fn step(a: f32, b: f32) -> f32 {
             "fn main() -> i64 { let text: String = \"\"; if text.is_empty() { return 42; } return 0; }",
             "fn main() -> i64 { let text: String = \"hi\"; if text.is_empty() { return 0; } return 42; }",
             "fn values() -> String { return \"\"; } fn main() -> i64 { if values().is_empty() { return 42; } return 0; }",
-            "fn is_empty(text: String) -> bool { return false; } fn main() -> i64 { let text: String = \"\"; if text.is_empty() { return 0; } return 42; }",
+            "fn is_empty(_text: String) -> bool { false } fn main() -> i64 { let text = String::from(\"\"); if text.is_empty() && !is_empty(text) {42} else {7} }",
         ];
         if cfg!(target_arch = "aarch64") {
             sources.push("struct Bag { text: String } impl Bag { fn answer(&mut self) -> i64 { self.text=\"hi\"; return self.text.len()+40; } } fn main() -> i64 { let mut bag: Bag = Bag { text: \"\" }; return Bag::answer(&mut bag); }");
@@ -5689,7 +5712,7 @@ fn step(a: f32, b: f32) -> f32 {
             "fn main()->i64 {let items=vec![true,false];if items[0] && !items[1] {42} else {0}}",
             "fn main()->i64 {let items=vec![20,22];items.clone().len()+40}",
             "fn values()->Vec<i64> {vec![20,22]} fn main()->i64 {let items:Vec<_>=values();items[0]+items[1]}",
-            "fn len(items:Vec<i64>)->i64 {42} fn main()->i64 {vec![0].len()}",
+            "fn len(_items:Vec<i64>)->i64 {41} fn main()->i64 {vec![0].len() as i64 + len(vec![1,2])}",
             "fn len(flag:bool)->i64 {if flag {7} else {0}} fn main()->i64 {let items:Vec<i64>=vec![20,22];items.len()+40}",
             "fn len(items:Vec<i64>,extra:i64)->i64 {extra} fn main()->i64 {let items:Vec<i64>=vec![20,22];items.len()+40}",
             "fn len(text:String)->i64 {0} fn main()->i64 {let items:[i64;2]=[20,22];items.len()+40}",
@@ -6134,6 +6157,10 @@ fn step(a: f32, b: f32) -> f32 {
     fn closure_parameters_infer_monomorphic_call_types() {
         for source in [
             "fn main()->i64 { let f=|x|x+2; f(40) }",
+            "fn main()->i64 { let bias=8i64; let f=|x|x^bias; f(3i64)+f(23i64) }",
+            "fn main()->i64 { let bias=8i64; (|x|x^bias)(34i64) }",
+            "fn main()->i64 { let bias=8i64; let f=|x,y|{if y{return x^bias;}x}; f(3i64,true)+f(31i64,false) }",
+            "fn main()->i64 { let bias=8i64; let f=|x|x^bias; let pass=|g|g; let other=pass(f); f(3i64)+other(23i64) }",
             "fn main()->i64 { let outer=|g|g(10.5)+g(10.5); let make=|| |x|x; let id=make(); (outer(id)*2.0) as i64 }",
             "fn main()->i64 { let f=|x|x; f(42) }",
             "fn main()->i64 { let f=|x|x+x; f(21.0) as i64 }",

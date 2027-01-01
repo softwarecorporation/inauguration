@@ -1,0 +1,43 @@
+extern c fn calloc(count: Int, size: Int) -> Int;
+extern c fn read(fd: Int, data: Int, count: Int) -> Int;
+extern c fn write(fd: Int, data: Int, count: Int) -> Int;
+
+fn recurrence(x: Int) -> Int {
+  let i = 0;
+  while i < 6000003 {
+    x = (x * 48271 + i) % 2147483647;
+    i = i + 1;
+  }
+  return x;
+}
+
+fn is-prime(n: Int) -> Bool {
+  let d = 2;
+  while d * d <= n {
+    if n % d == 0 { return false; }
+    d = d + 1;
+  }
+  return true;
+}
+
+fn count-primes(limit: Int) -> Int {
+  let n = 2;
+  let count = 0;
+  while n <= limit {
+    if is-prime(n) { count = count + 1; }
+    n = n + 1;
+  }
+  return count;
+}
+
+fn main() -> Int {
+  let data = calloc(1, 8);
+  if data == 0 || read(0, data, 2) != 2 { return 2; }
+  let seed = load8(data + 1);
+  let answer = 0;
+  if load8(data) == 0 { answer = recurrence(seed); }
+  else { answer = count-primes(400000 + seed * 997); }
+  store64(data, answer);
+  if write(1, data, 8) != 8 { return 3; }
+  return 0;
+}

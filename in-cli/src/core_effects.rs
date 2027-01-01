@@ -110,7 +110,11 @@ fn scan_expr<'a>(
     });
 }
 
-fn scan_body<'a>(body: &'a [Stmt], calls: &mut HashSet<&'a str>, aggregate: bool) -> bool {
+pub(crate) fn scan_body<'a>(
+    body: &'a [Stmt],
+    calls: &mut HashSet<&'a str>,
+    aggregate: bool,
+) -> bool {
     let mut fallible = false;
     let mut checked = false;
     for stmt in body {

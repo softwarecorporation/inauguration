@@ -138,6 +138,7 @@ pub fn desugar_module_with_semantics(
             let mut bound = declared_names.clone();
             bound.extend(params.iter().map(|(name, _)| name.clone()));
             collect_bound_names_in_body(body, &mut bound);
+            lower_shared_record_vectors(body);
             desugar_for_loops(body, &mut for_counter, &for_names, &bound);
         }
     }
@@ -187,6 +188,103 @@ pub(crate) fn lower_closures(module: &mut UnifiedModule) {
         .collect();
     module.decls.extend(extra_decls);
     crate::typecheck::TypeChecker::new().resolve_closure_calls(module, &closures);
+}
+
+/// A local record literal used only for shared iteration and reads needs no vector ABI.
+/// Select fixed storage at construction, never reinterpret an existing vector:
+/// both emitters validate flat array payloads and check each indexed borrow.
+fn lower_shared_record_vectors(body: &mut [Stmt]) {
+    use crate::core_ir::rust_references::{iteration_reference, value_kind};
+
+    fn record_literal(stmt: &Stmt) -> bool {
+        let Stmt::Let(_, Some(Typ::Vector(item)), Expr::ArrayLit(items)) = stmt else {
+            return false;
+        };
+        let Typ::Named(record) = item.as_ref() else {
+            return false;
+        };
+        !items.is_empty()
+            && items
+                .iter()
+                .all(|item| matches!(item, Expr::StructInit { name, .. } if name == record))
+    }
+
+    fn expression(expr: &Expr, shared: &mut HashSet<String>, other: &mut HashSet<String>) {
+        match expr {
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == "array-len")
+                    && matches!(args.as_slice(), [Expr::Ident(_)]) =>
+            {
+                return;
+            }
+            Expr::Field { base, .. } => {
+                // Only the field read is local. The index may still pass the vector on.
+                if let Expr::Index { base, index } = base.as_ref()
+                    && matches!(base.as_ref(), Expr::Ident(_))
+                {
+                    return expression(index, shared, other);
+                }
+            }
+            Expr::Unary { op, .. } if value_kind(op).is_some() => {
+                return crate::core_bindings::reserve_expr(expr, other);
+            }
+            Expr::Ident(_) | Expr::Closure { .. } => {
+                crate::core_bindings::reserve_expr(expr, other)
+            }
+            Expr::Block { body, .. } => uses(body, shared, other),
+            _ => {}
+        }
+        // Block results are expression children, unlike their statements.
+        for_each_expr_child(expr, &mut |child| expression(child, shared, other));
+    }
+
+    fn uses(body: &[Stmt], shared: &mut HashSet<String>, other: &mut HashSet<String>) {
+        for stmt in body {
+            match stmt {
+                Stmt::Loop {
+                    kind: LoopKind::For { .. },
+                    cond: Some(Expr::Unary { op, expr }),
+                    body,
+                } if iteration_reference(op).and_then(value_kind) == Some(false)
+                    && matches!(expr.as_ref(), Expr::Ident(_)) =>
+                {
+                    crate::core_bindings::reserve_expr(expr, shared);
+                    uses(body, shared, other);
+                }
+                Stmt::Let(_, _, expr) | Stmt::Expr(expr) | Stmt::Return(Some(expr)) => {
+                    expression(expr, shared, other);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    expression(cond, shared, other);
+                    uses(then_body, shared, other);
+                    uses(else_body, shared, other);
+                }
+                _ => crate::core_bindings::reserve_body(std::slice::from_ref(stmt), other),
+            }
+        }
+    }
+
+    if !body.iter().any(record_literal) {
+        return;
+    }
+    // Binding normalization made every local name unique within this function.
+    let mut shared = HashSet::new();
+    let mut other = HashSet::new();
+    uses(body, &mut shared, &mut other);
+    for stmt in body {
+        if record_literal(stmt)
+            && let Stmt::Let(name, Some(typ), _) = stmt
+            && shared.contains(name)
+            && !other.contains(name)
+            && let Typ::Vector(item) = typ
+        {
+            *typ = Typ::Array(item.clone());
+        }
+    }
 }
 
 fn desugar_for_loops(
@@ -3651,6 +3749,24 @@ mod tests {
         };
         let expanded = expand_for_loop("item".into(), iterator.clone(), Vec::new(), &mut 0);
         assert!(matches!(&expanded[0], Stmt::Let(_, _, expr) if expr == &iterator));
+    }
+
+    #[test]
+    fn shared_iteration_preserves_returned_record_vector_abi() {
+        let parsed = crate::compiler::rust_front::parse_rust_source(
+            "struct Row { hit: bool }
+             fn keep() -> Vec<Row> {
+                 let rows = vec![Row { hit: true }];
+                 let n = rows.iter().filter(|m| m.hit).count();
+                 if n == 1usize { rows } else { vec![Row { hit: false }] }
+             }",
+        )
+        .unwrap();
+        let mut module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+        desugar_module(&mut module);
+        assert!(module.decls.iter().any(|decl| matches!(decl, Decl::Function { body, .. }
+            if body.iter().any(|stmt| matches!(stmt, Stmt::Let(name, Some(Typ::Vector(_)), _) if name == "rows")))));
     }
 
     #[test]

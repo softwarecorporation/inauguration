@@ -16,6 +16,7 @@ pub mod boundary_common;
 pub mod core;
 pub mod driver;
 pub mod icore;
+pub mod inx;
 pub mod metadata;
 pub mod mir;
 pub mod mir_emit;
@@ -26,3 +27,12 @@ pub mod passes;
 pub mod pipeline;
 pub mod rust_front;
 pub mod tree_front;
+
+pub(crate) fn read_source_text(path: &std::path::Path) -> std::io::Result<String> {
+    String::from_utf8(std::fs::read(path)?).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("byte {}: invalid UTF-8", error.utf8_error().valid_up_to()),
+        )
+    })
+}

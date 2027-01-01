@@ -209,8 +209,9 @@ pub(crate) fn cmd_fix(
 pub(crate) fn cmd_canonicalize(invocation_cwd: &Path, path: &str, check: bool) -> Result<()> {
     let source_path = resolve_invocation_path(invocation_cwd, path);
     let source = fs::read_to_string(&source_path)?;
-    let canonical = inauguration::in_canonical::canonicalize_in_source(&source)
-        .map_err(|err| InError::Message(format!("canonicalize: {err}")))?;
+    let canonical =
+        inauguration::in_canonical::canonicalize_in_source_at(&source, Some(&source_path))
+            .map_err(|err| InError::Message(format!("canonicalize: {err}")))?;
     if check {
         if source == canonical {
             return Ok(());

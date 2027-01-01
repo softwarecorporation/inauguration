@@ -290,6 +290,10 @@ fn count_expr(e: &Expr, depth: u32, nodes: &mut usize) -> Result<(), String> {
             if matches!(callee.as_ref(), Expr::Ident(name) if name == "vector-clear") {
                 return Err("c-backend: vector clear requires owned native lowering".into());
             }
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TO_VEC)
+            {
+                return Err("c-backend: slice to_vec requires owned native lowering".into());
+            }
             count_expr(callee, depth + 1, nodes)?;
             for a in args {
                 count_expr(a, depth + 1, nodes)?;

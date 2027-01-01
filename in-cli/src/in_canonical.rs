@@ -1,12 +1,26 @@
+use crate::compiler::inx;
 use crate::core_ir::{Decl, Expr, LoopKind, MatchArm, Stmt, Typ};
+use std::path::Path;
 
 pub fn canonicalize_in_source(source: &str) -> Result<String, String> {
+    canonicalize_in_source_at(source, None)
+}
+
+/// Resolve the root's imports for inference without copying them into its output.
+pub fn canonicalize_in_source_at(source: &str, path: Option<&Path>) -> Result<String, String> {
+    let parts;
+    let (source, foreign, regions) = if let Some(path) = path.filter(|path| inx::is_inx(path)) {
+        parts = inx::parse_regions(path, source)?;
+        (parts.in_source.as_str(), parts.foreign, parts.regions)
+    } else {
+        (source, Vec::new(), Vec::new())
+    };
     let crate::in_lang_parse::module::CanonicalSource {
         module,
         items,
         generated_count,
         counts,
-    } = crate::in_lang_parse::module::parse_in_source_for_canonical(source)?;
+    } = crate::in_lang_parse::module::parse_in_source_for_canonical(source, path, foreign)?;
     let mut declarations = module.decls.into_iter().skip(generated_count);
     let mut counts = counts.into_iter();
     let mut out = String::new();
@@ -47,6 +61,12 @@ pub fn canonicalize_in_source(source: &str) -> Result<String, String> {
     }
     if declarations.next().is_some() {
         return Err(".in: extra source declaration provenance".into());
+    }
+    // Rust functions are not `.in` declarations. Keep their source, including
+    // comments and raw identifiers, after the typed `.in` section.
+    for region in regions {
+        out.push_str("\n\n");
+        out.push_str(region);
     }
     out.push('\n');
     Ok(out)
@@ -568,6 +588,53 @@ fn format_match(scrutinee: &Expr, arms: &[MatchArm], depth: usize, indent: &str,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inferred_matches_and_calls_preserve_lexical_bindings() {
+        for (source, expected) in [
+            (
+                "main:\n  return match true { true { 41 } false { 9 } }",
+                "fn main() -> Int",
+            ),
+            (
+                "var n: Bool = false\nmain:\n  match 37 { n { return n; } }",
+                "fn main() -> Int",
+            ),
+            (
+                "ok(x):\n  return x\nfn main() -> Int { match 1 { _ if ok(true) { return 5; } } return 2; }",
+                "fn ok(x: Bool) -> Bool",
+            ),
+            (
+                "head(values):\n  return match values { [item, ..] { item } _ { 0 } }\nmain:\n  return head([7, 11])",
+                "fn head(values: [Int]) -> Int",
+            ),
+            ("main:\n  return array-repeat(17, 3)[1]", "fn main() -> Int"),
+            (
+                "fn array-repeat(x: Int, n: Int) -> Bool { return x > n; }\nmain:\n  return array-repeat(17, 3)",
+                "fn main() -> Bool",
+            ),
+            (
+                "fn current-value() -> Int { return 34; }\nmain:\n  return current_value()",
+                "fn main() -> Int",
+            ),
+            (
+                "fn current-value() -> Int { return 34; }\nfn current_value() -> Bool { return false; }\nmain:\n  return current_value()",
+                "fn main() -> Bool",
+            ),
+        ] {
+            let output =
+                super::canonicalize_in_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert!(output.contains(expected), "{output}");
+            assert_eq!(super::canonicalize_in_source(&output).unwrap(), output);
+        }
+        for source in [
+            "main:\n  return match true { true { 7 } false { false } }",
+            "main:\n  match 1 { n if n { return 5; } }\n  return 2",
+        ] {
+            let err = super::canonicalize_in_source(source).unwrap_err();
+            assert!(err.contains("type conflict"), "{err}");
+        }
+    }
+
     #[test]
     fn canonical_string_literals_roundtrip_control_bytes_and_unicode() {
         for value in ["\0", "\u{1}\u{7}\u{1b}", "\\0\\u{1}", "λ雪\n\r\t\"\\"] {

@@ -700,8 +700,7 @@ thread_local! {
     static MATCHES: RefCell<Vec<Option<Box<Matches>>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Process arguments substituted for the real ones by a test. The JIT may
-/// execute on another thread, so this is process-wide; one test uses it.
+/// A JIT worker can read the test's arguments on a different thread.
 #[cfg(test)]
 static PROCESS_ARGUMENTS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
@@ -735,10 +734,21 @@ fn store_in(matches: Matches, slot: &mut Vec<Option<Box<Matches>>>) -> i64 {
     index as i64
 }
 
-/// Replace the process arguments for the rest of the calling test.
+/// Serialize overrides for the whole invocation, without locking out the reader.
 #[cfg(test)]
-pub(crate) fn set_process_arguments(arguments: Option<Vec<String>>) {
-    *PROCESS_ARGUMENTS.lock().unwrap() = arguments;
+pub(crate) fn with_process_arguments<T>(arguments: Vec<String>, run: impl FnOnce() -> T) -> T {
+    static INVOCATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *PROCESS_ARGUMENTS.lock().unwrap() = None;
+        }
+    }
+
+    let _invocation = INVOCATION.lock().unwrap_or_else(|err| err.into_inner());
+    *PROCESS_ARGUMENTS.lock().unwrap() = Some(arguments);
+    let _reset = Reset;
+    run()
 }
 
 /// The process arguments, with the program's name first. An argument that is

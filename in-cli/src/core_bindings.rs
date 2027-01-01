@@ -67,6 +67,25 @@ pub(crate) fn normalize_decls(decls: &mut [Decl]) {
     normalize_members(decls, &names, &references);
 }
 
+/// Flattened methods live in their owner's lexical module. Type arguments
+/// distinguish impls, but neither they nor the trait introduce a value scope.
+pub(crate) fn impl_module(scope: &str, is_type: impl Fn(&str) -> bool) -> &str {
+    let mut owner = scope
+        .split_once('<')
+        .map_or(scope, |(base, _)| base.trim_end_matches("::"));
+    loop {
+        let (parent, leaf) = owner.rsplit_once("::").unwrap_or(("", owner));
+        // `impl Read for &File` has a reference owner, not a nominal `&File` declaration.
+        if leaf.starts_with('&') || is_type(owner) {
+            return parent;
+        }
+        if parent.is_empty() {
+            return scope;
+        }
+        owner = parent;
+    }
+}
+
 fn normalize_members(
     decls: &mut [Decl],
     names: &HashSet<String>,
@@ -108,10 +127,11 @@ pub(crate) fn normalize_function_with_references(
     let mut bindings = Bindings {
         reserved,
         module_names: names,
+        references,
         declared: HashSet::new(),
         next: 0,
     };
-    let mut scope = references.clone();
+    let mut scope = HashMap::new();
     for (name, _) in params {
         bindings.bind(name, &mut scope);
     }
@@ -128,10 +148,11 @@ pub(crate) fn normalize_initializer_with_references(
     let mut bindings = Bindings {
         reserved,
         module_names: names,
+        references,
         declared: HashSet::new(),
         next: 0,
     };
-    bindings.expr(expr, references);
+    bindings.expr(expr, &HashMap::new());
 }
 
 pub(crate) fn reserve_expr(expr: &Expr, names: &mut HashSet<String>) {
@@ -306,6 +327,8 @@ pub(crate) fn render_pattern(pattern: &MatchPattern) -> String {
 struct Bindings<'a> {
     reserved: HashSet<String>,
     module_names: &'a HashSet<String>,
+    // Only lexical bindings vary between nested scopes. Share module aliases.
+    references: &'a HashMap<String, String>,
     declared: HashSet<String>,
     next: usize,
 }
@@ -340,15 +363,15 @@ impl Bindings<'_> {
         }
     }
 
-    fn reference(name: &mut String, scope: &HashMap<String, String>) {
-        if let Some(resolved) = scope.get(name) {
-            *name = resolved.clone();
+    fn reference(&self, name: &mut String, scope: &HashMap<String, String>) {
+        if let Some(resolved) = scope.get(name).or_else(|| self.references.get(name)) {
+            name.clone_from(resolved);
         }
     }
 
     fn expr(&mut self, expr: &mut Expr, scope: &HashMap<String, String>) {
         match expr {
-            Expr::Ident(name) => Self::reference(name, scope),
+            Expr::Ident(name) => self.reference(name, scope),
             Expr::MatchValue { scrutinee, arms } => {
                 self.expr(scrutinee, scope);
                 for arm in arms {
@@ -413,7 +436,7 @@ impl Bindings<'_> {
                 ..
             } => {
                 for capture in captures {
-                    Self::reference(capture, scope);
+                    self.reference(capture, scope);
                 }
                 let mut inner = scope.clone();
                 for (name, _) in params {
@@ -434,7 +457,7 @@ impl Bindings<'_> {
                     self.bind(name, scope);
                 }
                 Stmt::Assign(name, expr) => {
-                    Self::reference(name, scope);
+                    self.reference(name, scope);
                     self.expr(expr, scope);
                 }
                 Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => {

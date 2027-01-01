@@ -4,11 +4,12 @@ mod rust_callables;
 mod rust_floats;
 mod rust_generics;
 pub(crate) mod rust_integers;
+mod rust_option_views;
 mod rust_trait_methods;
 mod type_proofs;
 #[path = "typecheck/vector_inference.rs"]
 mod vector_inference;
-use crate::core_ir::{Decl, Expr, MatchPattern, MethodSig, Stmt, Typ, UnifiedModule};
+use crate::core_ir::{Decl, Expr, MatchPattern, MethodSig, Stmt, Typ, UnifiedModule, rust_options};
 use crate::parser_registry::{ParserId, ResolvedBuildParser};
 use std::collections::{HashMap, HashSet};
 
@@ -97,6 +98,7 @@ fn resolved_closure_type(typ: &Typ) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResolvePolicy {
     Ordinary,
+    ClosureInfer,
     ClosureValidate,
     CValues,
     RustFixedArrays,
@@ -128,12 +130,121 @@ impl ResolvePolicy {
             Self::RustFixedArrays | Self::RustArrayInference | Self::RustArrayValidate
         )
     }
+    // A local may carry the source elements of a branch to an aggregate later,
+    // after the ordinary join would have erased them.
+    fn vector_join(self, live: &[Option<Typ>]) -> Option<Typ> {
+        use crate::core_ir::type_proofs;
+        if !self.destinations() {
+            return None;
+        }
+        let mut vector = live
+            .iter()
+            .flatten()
+            .find(|typ| matches!(typ, Typ::Vector(_)))?
+            .clone();
+        let mut failure = None;
+        for typ in live {
+            let next = match typ {
+                Some(actual @ Typ::Vector(right)) => {
+                    // Empty literals and unsuffixed integer literals can take
+                    // the other arm's element. Two explicit kinds must agree.
+                    if let Typ::Vector(left) = &mut vector
+                        && let Ok(element) = rust_arrays::merge_element(left, right, 0)
+                    {
+                        **left = element;
+                        None
+                    } else {
+                        rust_options::vector_payload_failure(&vector, actual)
+                    }
+                }
+                _ => Some(type_proofs::ResolutionFailure::Unsupported(
+                    "Option payload branch lacks a proven vector element type".into(),
+                )),
+            };
+            failure = type_proofs::prefer_failure(failure, next);
+        }
+        Some(match failure {
+            Some(failure) => Typ::Vector(Box::new(failure.typ())),
+            None => vector,
+        })
+    }
+}
+
+// Weak integer literals can take the kind of another branch or a destination.
+// Unrelated fields still use the ordinary join, but cannot mask a contradiction.
+fn join_aggregate_kinds(
+    left: &Typ,
+    right: &Typ,
+) -> Result<Option<Typ>, crate::core_ir::type_proofs::ResolutionFailure> {
+    use crate::core_ir::{tuples, type_proofs};
+    if left == right {
+        return Ok(Some(left.clone()));
+    }
+    match (left, right) {
+        _ if crate::core_ir::rust_arrays::scalar(left)
+            && crate::core_ir::rust_arrays::scalar(right) =>
+        {
+            rust_arrays::merge_element(left, right, 1)
+                .map(Some)
+                .map_err(|proof| {
+                    if proof.is_invalid() {
+                        type_proofs::ResolutionFailure::Invalid(
+                            "tuple fields have different source types".into(),
+                        )
+                    } else {
+                        proof
+                    }
+                })
+        }
+        (Typ::Vector(a), Typ::Vector(b)) => {
+            if let Some(failure) = type_proofs::prefer_failure(
+                type_proofs::failure_in_type(a),
+                type_proofs::failure_in_type(b),
+            ) {
+                return Err(failure);
+            }
+            match rust_arrays::merge_element(a, b, 0) {
+                Ok(element) => Ok(Some(Typ::Vector(Box::new(element)))),
+                Err(proof) if proof.is_invalid() => Err(type_proofs::ResolutionFailure::Invalid(
+                    "tuple vector elements have different source types".into(),
+                )),
+                Err(_) => Ok(None),
+            }
+        }
+        (Typ::Named(a), Typ::Named(b)) => {
+            let (Some(a), Some(b)) = (tuples::fields(a), tuples::fields(b)) else {
+                return Ok(None);
+            };
+            let mut fields = Vec::with_capacity(a.len());
+            for ((_, left), (_, right)) in a.iter().zip(&b) {
+                if let Some(field) = join_aggregate_kinds(left, right)? {
+                    fields.push(field);
+                }
+            }
+            Ok((fields.len() == a.len() && fields.len() == b.len()).then(|| tuples::typ(&fields)))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClosureCalls {
+    targets: HashMap<String, String>,
+    // These snapshot signatures came from calls, not source annotations.
+    inferred: HashSet<String>,
+}
+
+enum RankedProviders<'a> {
+    None,
+    Unique { target: &'a str, adjustment: usize },
+    Ambiguous(Vec<&'a str>),
 }
 
 pub(crate) struct Facts {
     functions: HashMap<String, (Vec<(String, Typ)>, Typ)>,
     generic_parameters: HashMap<String, Vec<String>>,
     callable_signatures: HashMap<String, crate::core_ir::rust_callables::Signature>,
+    record_results: HashSet<String>,
     rigid_callables: HashMap<String, crate::core_ir::rust_callables::Signature>,
     bound_trait_methods: Vec<crate::core_ir::rust_generics::TraitObligation>,
     callable_alias_origins: HashMap<String, Option<String>>,
@@ -143,7 +254,7 @@ pub(crate) struct Facts {
     /// through exactly one of them.
     implementations: HashMap<String, HashMap<String, Vec<String>>>,
     structs: HashMap<String, Vec<(String, Typ)>>,
-    closures: HashMap<String, String>,
+    closures: ClosureCalls,
     closure_environments: std::collections::HashSet<String>,
     unary_methods: Option<crate::boundary_ir::UnaryMethodBindings>,
     unary_method_errors: std::cell::RefCell<Vec<String>>,
@@ -163,6 +274,112 @@ impl Facts {
         self.structs.get(name).map(Vec::as_slice)
     }
 
+    /// Only borrow an untouched parameter for the duration of a direct call.
+    /// The source destination must rule out a borrow in either Result arm.
+    fn borrow_option_arguments(&self, caller: &str, body: &mut [Stmt]) {
+        use crate::compiler::rust_front::source_direct_result;
+        let (prior, call, propagate) = match body {
+            [prior @ .., Stmt::Return(Some(call))] => (prior, call, false),
+            [
+                prior @ ..,
+                Stmt::Let(_, _, call) | Stmt::Expr(call),
+                Stmt::Propagate,
+            ] => (prior, call, true),
+            _ => return,
+        };
+        let Expr::Call { callee, args } = call else {
+            return;
+        };
+        let Expr::Ident(target) = callee.as_ref() else {
+            return;
+        };
+        let ordinary = |name: &str| {
+            let signature = self.callable_signatures.get(name)?;
+            let (params, ret) = self.function_signature(name)?;
+            (signature.ordinary_rust_form()
+                && self.generic_parameters.get(name)?.is_empty()
+                && params.len() == signature.parameters.len())
+            .then_some((
+                params,
+                signature,
+                self.record_results.contains(name).then_some(ret),
+            ))
+        };
+        for index in 0..args.len() {
+            let Expr::Call {
+                callee,
+                args: operands,
+            } = &args[index]
+            else {
+                continue;
+            };
+            let [Expr::Ident(owner)] = operands.as_slice() else {
+                continue;
+            };
+            if !matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_deref"))
+            {
+                continue;
+            }
+            let (Some((inputs, source, caller_record)), Some((params, sink, target_record))) =
+                (ordinary(caller), ordinary(target))
+            else {
+                return;
+            };
+            if params.len() != args.len() {
+                return;
+            }
+            let Some(input) = inputs.iter().position(|(name, _)| name == owner) else {
+                continue;
+            };
+            let mut used = HashSet::new();
+            crate::core_bindings::reserve_body(prior, &mut used);
+            for arg in args[..index].iter().chain(&args[index + 1..]) {
+                crate::core_bindings::reserve_expr(arg, &mut used);
+            }
+            if !used.contains(owner)
+                && let Some(view) = rust_options::as_deref_str(
+                    owner,
+                    (&source.parameters[input], &inputs[input].1),
+                    (&sink.parameters[index], &params[index].1),
+                )
+            {
+                // `?` forwards only E. A bare return must forward the whole
+                // source type, even when Result<T, E> and T share a return slot.
+                let returned = source_direct_result(&source.result, caller_record);
+                let result = source_direct_result(&sink.result, target_record);
+                if propagate {
+                    match (returned, result) {
+                        (Some((_, expected)), Some((_, actual))) if expected == actual => {}
+                        (Some(_), _) | (_, Some(_)) => {
+                            args[index] = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                                    "cannot propagate `{target}` from `{caller}`: source Result error types disagree"
+                                ))
+                                .symbol(),
+                            );
+                            return;
+                        }
+                        _ => return,
+                    }
+                } else if source.result != sink.result {
+                    // Do not let the context-free scalar consumer pass retry
+                    // a call whose source destination already contradicted it.
+                    if result.is_some() || returned.is_some() {
+                        args[index] = Expr::Ident(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            format!("cannot forward `{target}` from `{caller}`: source Result types disagree")
+                        ).symbol());
+                    }
+                    return;
+                } else if (result.is_none() || returned.is_none())
+                    && !rust_option_views::consuming_result(&sink.result)
+                {
+                    return;
+                }
+                args[index] = view;
+            }
+        }
+    }
+
     // Audit-only bounds permit invocation without making the opaque receiver
     // a Copy function pointer or equating it with a particular function item.
     fn rigid_callable(&self, typ: &Typ) -> Option<crate::core_ir::rust_callables::Signature> {
@@ -175,13 +392,26 @@ impl Facts {
         self.rigid_callables.get(name).cloned()
     }
 
-    fn closure_target(&self, captures: &str) -> Option<&str> {
-        if !self.structs.get(captures)?.is_empty() && !self.closure_environments.contains(captures)
-        {
+    fn closure_target(&self, captures: &str, arguments: Option<&[Option<Typ>]>) -> Option<&str> {
+        let snapshot = !self.structs.get(captures)?.is_empty();
+        if snapshot && !self.closure_environments.contains(captures) {
             return None;
         }
-        let target = self.closures.get(captures)?;
+        let target = self.closures.targets.get(captures)?;
         let (params, ret) = self.functions.get(target)?;
+        // Aliases and match guards may resolve after the first call fixes the signature.
+        if self.closures.inferred.contains(target) {
+            let arguments = arguments?;
+            if !matches!(ret, Typ::Void) && !closure_inference::source_scalar(ret)
+                || params.len() != arguments.len() + 1
+                || params[1..]
+                    .iter()
+                    .zip(arguments)
+                    .any(|((_, expected), actual)| actual.as_ref() != Some(expected))
+            {
+                return None;
+            }
+        }
         (resolved_closure_type(ret) && params.iter().all(|(_, typ)| resolved_closure_type(typ)))
             .then_some(target.as_str())
     }
@@ -193,6 +423,121 @@ impl Facts {
             .get(owner)
             .and_then(|methods| methods.get(method))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Rank all `self`-taking implementations of `method` for `owner` against
+    /// `receiver` in Rust deref + autoref order, with inherent methods ahead of
+    /// trait methods at the same adjustment.
+    fn rank_method_providers<'a>(
+        &'a self,
+        receiver: &Typ,
+        owner: &str,
+        method: &str,
+    ) -> RankedProviders<'a> {
+        let mut best: Option<(usize, bool)> = None;
+        let mut first: Option<&'a str> = None;
+        let mut ambiguous = Vec::new();
+        for target in self.implementations_of(owner, method) {
+            let Some((_, parameter)) = self.functions.get(target).and_then(|(p, _)| p.first())
+            else {
+                continue;
+            };
+            let Some(adjustment) = rust_trait_methods::receiver_rank(receiver, parameter) else {
+                continue;
+            };
+            let inherent = target
+                .rsplit_once("::")
+                .is_some_and(|(prefix, _)| prefix == owner);
+            let rank = (adjustment, !inherent);
+            match best {
+                Some(current) if rank > current => {}
+                Some(current) if rank == current => {
+                    if ambiguous.is_empty()
+                        && let Some(prev) = first
+                    {
+                        ambiguous.push(prev);
+                    }
+                    ambiguous.push(target.as_str());
+                }
+                _ => {
+                    best = Some(rank);
+                    first = Some(target.as_str());
+                    ambiguous.clear();
+                }
+            }
+        }
+        if !ambiguous.is_empty() {
+            RankedProviders::Ambiguous(ambiguous)
+        } else if let (Some((adjustment, _)), Some(target)) = (best, first) {
+            RankedProviders::Unique { target, adjustment }
+        } else {
+            RankedProviders::None
+        }
+    }
+
+    fn takes_mutable_self(&self, function: &str) -> bool {
+        matches!(
+            self.functions.get(function).and_then(|(params, _)| params.first()),
+            Some((_, Typ::Named(ty)))
+                if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable)
+        )
+    }
+
+    // Generated container layouts also appear in `structs`. They are not
+    // declarations of source records with a proven aggregate borrow ABI.
+    fn is_record(&self, typ: &Typ) -> bool {
+        let Typ::Named(name) = typ else { return false };
+        !name.starts_with('#')
+            && self
+                .structs
+                .get(name)
+                .is_some_and(|fields| !fields.is_empty())
+            && crate::core_ir::tuples::fields(name).is_none()
+            && crate::core_ir::rust_options::payload(name).is_none()
+            && crate::core_ir::rust_boxes::payload(name).is_none()
+    }
+
+    fn is_shared_record(&self, typ: &Typ) -> bool {
+        matches!(typ, Typ::Named(name) if crate::core_ir::rust_references::decode(name)
+            .is_some_and(|reference| !reference.mutable && self.is_record(&reference.referent)))
+    }
+
+    fn copy_enum(&self, owner: &str, source: &mut Expr) {
+        use crate::core_ir::{rust_references::COPY_ENUM, type_proofs::ResolutionFailure};
+        *source = match self.implementations_of(owner, COPY_ENUM) {
+            [copy] if self.implementations_of(owner, "drop").is_empty() => Expr::Call {
+                callee: Box::new(Expr::Ident(copy.clone())),
+                args: vec![std::mem::replace(source, Expr::UnitLit)],
+            },
+            _ => Expr::Ident(
+                ResolutionFailure::Unsupported(format!(
+                    "cannot move `{owner}` through a reference without a proven Copy implementation"
+                ))
+                .symbol(),
+            ),
+        };
+    }
+
+    /// Project a single Box only for an unambiguous inherent `fn method(&self, ...)`.
+    fn boxed_shared_method(&self, owner: &str, method: &str, arity: usize) -> Option<&str> {
+        let Typ::Named(payload) = crate::core_ir::rust_boxes::payload(owner)? else {
+            return None;
+        };
+        let [target] = self.implementations_of(&payload, method) else {
+            return None;
+        };
+        let (params, _) = self.function_signature(target)?;
+        let (name, Typ::Named(receiver)) = params.first()? else {
+            return None;
+        };
+        let reference = crate::core_ir::rust_references::decode(receiver)?;
+        (self.structs.contains_key(&payload)
+            && target.rsplit_once("::") == Some((payload.as_str(), method))
+            && params.len() == arity
+            && name == "self"
+            && !reference.mutable
+            && reference.referent == Typ::Named(payload))
+        .then_some(target)
     }
 
     pub(crate) fn value_receiver_index(&self, function: &str) -> Option<usize> {
@@ -213,14 +558,18 @@ impl Facts {
 enum ValueContext<'a> {
     Expression(Option<&'a Typ>),
     Destination(Option<&'a Typ>),
+    // Only a call statement discards its result. An unknown destination may still use it.
+    DiscardedCall,
     // A receiver projection or explicit borrow uses storage without moving it.
     Place,
+    // A direct call whose returned reference is read before the caller resumes.
+    ReadReference,
 }
 impl<'a> ValueContext<'a> {
     fn expected(self) -> Option<&'a Typ> {
         match self {
             Self::Expression(value) | Self::Destination(value) => value,
-            Self::Place => None,
+            Self::Place | Self::DiscardedCall | Self::ReadReference => None,
         }
     }
     fn destination(self) -> bool {
@@ -246,6 +595,24 @@ pub(super) struct ResolvedInputs<'a> {
 }
 #[cfg(test)]
 thread_local! {static TYPED_BODY_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
+/// Branches copy this environment. Keep only globals the body can name,
+/// including assignment targets, captures and names used in nested scopes.
+fn function_environment(
+    globals: &HashMap<String, Typ>,
+    params: &[(String, Typ)],
+    body: &[Stmt],
+) -> HashMap<String, Typ> {
+    let mut names = HashSet::new();
+    if !globals.is_empty() {
+        crate::core_bindings::reserve_body(body, &mut names);
+    }
+    names
+        .into_iter()
+        .filter_map(|name| globals.get(&name).map(|typ| (name, typ.clone())))
+        .chain(params.iter().cloned())
+        .collect()
+}
 
 impl TypeChecker {
     pub fn new() -> Self {
@@ -304,8 +671,7 @@ impl TypeChecker {
             ..
         } = decl
         {
-            let mut env = globals.clone();
-            env.extend(params.iter().cloned());
+            let mut env = function_environment(globals, params, body);
             self.check_stmts(name, ret, body, facts, &mut env, &mut errors);
         }
         errors
@@ -341,8 +707,7 @@ impl TypeChecker {
                 if initialization_errors.contains_key(name) {
                     return None;
                 }
-                let mut env = globals.clone();
-                env.extend(params.iter().cloned());
+                let mut env = function_environment(&globals, params, body);
                 let mut errors = Vec::new();
                 self.check_stmts(name, ret, body, &facts, &mut env, &mut errors);
                 errors.is_empty().then(|| name.clone())
@@ -382,6 +747,10 @@ impl TypeChecker {
         closures: &HashMap<String, String>,
     ) {
         let generated: std::collections::HashSet<_> = closures.values().cloned().collect();
+        let mut calls = ClosureCalls {
+            targets: closures.clone(),
+            inferred: HashSet::new(),
+        };
         loop {
             let returns: HashMap<_, _> = module
                 .decls
@@ -393,9 +762,13 @@ impl TypeChecker {
                     _ => None,
                 })
                 .collect();
-            let _ =
-                self.resolve_typed_operators(module, ResolvePolicy::Ordinary, Some(closures), None);
-            let parameters_changed = closure_inference::infer(self, module, closures);
+            let _ = self.resolve_typed_operators(
+                module,
+                ResolvePolicy::ClosureInfer,
+                Some(&calls),
+                None,
+            );
+            let parameters_changed = closure_inference::infer(self, module, &mut calls);
             let returns_changed = module.decls.iter().any(|decl| match decl {
                 Decl::Function { name, ret, .. } => {
                     returns.get(name).is_some_and(|previous| previous != ret)
@@ -409,7 +782,7 @@ impl TypeChecker {
         let _ = self.resolve_typed_operators(
             module,
             ResolvePolicy::ClosureValidate,
-            Some(closures),
+            Some(&calls),
             None,
         );
     }
@@ -447,17 +820,43 @@ impl TypeChecker {
         &self,
         module: &mut UnifiedModule,
         policy: ResolvePolicy,
-        closures: Option<&HashMap<String, String>>,
+        closures: Option<&ClosureCalls>,
         unary_methods: Option<&crate::boundary_ir::UnaryMethodBindings>,
     ) -> Vec<String> {
         crate::core_bindings::normalize_decls(&mut module.decls);
         crate::core_ir::tuples::register(module);
         let mut facts = self.collect_facts(module);
+        // A by-value trait method could win before Option's shared borrow.
+        // Check direct call destinations first, then the remaining chains.
+        if policy == ResolvePolicy::RustGenericArguments
+            && !facts.functions.iter().any(|(name, (parameters, _))| {
+                name.ends_with("::as_deref")
+                    && parameters.first().is_some_and(|(name, _)| name == "self")
+            })
+        {
+            for decl in &mut module.decls {
+                if let Decl::Function {
+                    name,
+                    body,
+                    type_params,
+                    ..
+                } = decl
+                    && type_params.is_empty()
+                {
+                    for index in 0..body.len() {
+                        if index + 1 == body.len() || matches!(body[index], Stmt::Propagate) {
+                            facts.borrow_option_arguments(name, &mut body[..=index]);
+                        }
+                    }
+                }
+            }
+            rust_option_views::prepare(&mut module.decls, &facts);
+        }
         facts.unary_methods = unary_methods.cloned();
         if let Some(closures) = closures {
             facts.closures = closures.clone();
             facts.closure_environments =
-                closure_inference::proven_environments(module, &facts, closures);
+                closure_inference::proven_environments(module, &facts, &closures.targets);
         }
         let globals: HashMap<String, Typ> = module
             .decls
@@ -467,7 +866,8 @@ impl TypeChecker {
                 _ => None,
             })
             .collect();
-        let generated: std::collections::HashSet<_> = facts.closures.values().cloned().collect();
+        let generated: std::collections::HashSet<_> =
+            facts.closures.targets.values().cloned().collect();
         let mut float_invalid = None;
         // Nested closures are appended before their parents during lifting.
         for closure_phase in [true, false] {
@@ -490,12 +890,10 @@ impl TypeChecker {
                         {
                             continue;
                         }
-                        let mut env = globals.clone();
-                        env.extend(params.iter().cloned());
-                        let initial = env.clone();
+                        let mut env = function_environment(&globals, params, body);
                         if policy.floats() {
                             *facts.float_constraints.borrow_mut() = Default::default();
-                            for (name, typ) in &initial {
+                            for (name, typ) in &env {
                                 facts.float_constraints.borrow_mut().bind(name, typ);
                             }
                             loop {
@@ -503,7 +901,7 @@ impl TypeChecker {
                                 self.resolve_typed_body(
                                     body,
                                     &facts,
-                                    &mut initial.clone(),
+                                    &mut env.clone(),
                                     Some(ret),
                                     ResolvePolicy::RustFloatInference,
                                 );
@@ -514,7 +912,7 @@ impl TypeChecker {
                         }
                         if policy.arrays() {
                             *facts.array_constraints.borrow_mut() = Default::default();
-                            for (name, typ) in &initial {
+                            for (name, typ) in &env {
                                 facts.array_constraints.borrow_mut().bind(name, typ);
                             }
                             loop {
@@ -522,7 +920,7 @@ impl TypeChecker {
                                 self.resolve_typed_body(
                                     body,
                                     &facts,
-                                    &mut initial.clone(),
+                                    &mut env.clone(),
                                     Some(ret),
                                     ResolvePolicy::RustArrayInference,
                                 );
@@ -531,6 +929,7 @@ impl TypeChecker {
                                 }
                             }
                         }
+                        let initial = closure_phase.then(|| env.clone());
                         self.resolve_typed_body(body, &facts, &mut env, Some(ret), policy);
                         if policy.floats()
                             && let Some(proof) =
@@ -559,14 +958,23 @@ impl TypeChecker {
                                 body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
                             }
                         }
-                        if closure_phase {
+                        if let Some(initial) = initial {
+                            let snapshot = facts.closures.inferred.contains(name);
+                            let unknown = matches!(ret, Typ::Generic(name) if name == "_");
                             if !policy.arrays()
-                                && matches!(ret, Typ::Generic(name) if name == "_")
+                                && (unknown || snapshot)
                                 && params.iter().all(|(_, typ)| resolved_closure_type(typ))
-                                && let Some(inferred) =
-                                    self.infer_closure_return(body, &facts, &initial)
                             {
-                                *ret = inferred;
+                                let inferred =
+                                    self.infer_closure_return(body, &facts, &initial, snapshot);
+                                if unknown && let Some(inferred) = inferred {
+                                    *ret = inferred;
+                                } else if snapshot
+                                    && inferred.as_ref() != Some(ret)
+                                    && let Some((_, Typ::Named(captures))) = params.first()
+                                {
+                                    facts.closure_environments.remove(captures);
+                                }
                             }
                             facts
                                 .functions
@@ -697,24 +1105,34 @@ impl TypeChecker {
         body: &[Stmt],
         facts: &Facts,
         initial: &HashMap<String, Typ>,
+        inferred_snapshot: bool,
     ) -> Option<Typ> {
-        self.infer_return_with(
+        let returns = self.return_types_with(
             body,
             facts,
             initial,
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
-        )
+        )?;
+        if inferred_snapshot {
+            // Canonical carriers erase both borrowed results and integer widths.
+            let typ = returns.first()?;
+            return returns
+                .iter()
+                .all(|other| other == typ)
+                .then(|| typ.clone());
+        }
+        Self::join_return_types(&returns)
     }
 
-    fn infer_return_with(
+    fn return_types_with(
         &self,
         body: &[Stmt],
         facts: &Facts,
         initial: &HashMap<String, Typ>,
         resolve: &impl Fn(&Expr, &HashMap<String, Typ>) -> Option<Typ>,
         update: &impl Fn(&Stmt, &mut HashMap<String, Typ>) -> Option<()>,
-    ) -> Option<Typ> {
+    ) -> Option<Vec<Typ>> {
         fn walk(
             checker: &TypeChecker,
             body: &[Stmt],
@@ -745,6 +1163,17 @@ impl TypeChecker {
                             None => Typ::Void,
                         });
                         falls = false;
+                    }
+                    Stmt::Expr(Expr::Block { body, result: None }) => {
+                        falls = walk(
+                            checker,
+                            body,
+                            facts,
+                            &mut env.clone(),
+                            returns,
+                            resolve,
+                            update,
+                        )?;
                     }
                     Stmt::If {
                         cond,
@@ -863,6 +1292,10 @@ impl TypeChecker {
         )? {
             returns.push(Typ::Void);
         }
+        Some(returns)
+    }
+
+    fn join_return_types(returns: &[Typ]) -> Option<Typ> {
         if let Some(typ) =
             rust_floats::join_types(&returns.iter().cloned().map(Some).collect::<Vec<_>>())
         {
@@ -982,7 +1415,7 @@ impl TypeChecker {
         let Expr::Ident(name) = callee.as_ref() else {
             return false;
         };
-        if name == "#receiver-method:clone"
+        if crate::core_ir::receiver_name(name) == Some("clone")
             && let [source] = args.as_mut_slice()
         {
             return self.resolve_vector_allocation(source, expected, facts);
@@ -1109,18 +1542,10 @@ impl TypeChecker {
         )
         .c_kind
     }
-    fn borrowed_place(&self, expr: &Expr, facts: &Facts, env: &HashMap<String, Typ>) -> bool {
-        if self
-            .expr_type(expr, facts, env)
-            .as_ref()
-            .is_some_and(crate::core_ir::rust_references::has_reference_proof)
-        {
-            return true;
-        }
-        match expr {
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.borrowed_place(base, facts, env)
-            }
+
+    fn place_projections(expr: &Expr) -> impl Iterator<Item = &Expr> {
+        std::iter::successors(Some(expr), |place| match *place {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => Some(base.as_ref()),
             Expr::Unary { op, expr }
                 if matches!(
                     op.as_str(),
@@ -1128,9 +1553,74 @@ impl TypeChecker {
                         | crate::core_ir::rust_references::VIEW_READ
                 ) =>
             {
-                self.borrowed_place(expr, facts, env)
+                Some(expr.as_ref())
             }
-            _ => false,
+            _ => None,
+        })
+    }
+
+    fn mutable_receiver_place(
+        &self,
+        place: &Expr,
+        facts: &Facts,
+        env: &HashMap<String, Typ>,
+        mut writable: bool,
+        adjustment: usize,
+    ) -> bool {
+        // A mutable reference grants write access without `let mut`. A shared
+        // reference anywhere along the dereferenced path forbids it, even on `mut b`.
+        let mut deref_limit = Some(adjustment / 3 + usize::from(adjustment.is_multiple_of(3)));
+        let mut current = Some(place);
+        while let Some(projection) = current {
+            let mut typ = self.expr_type(projection, facts, env);
+            let mut remaining = deref_limit;
+            while remaining.is_none_or(|count| count > 0)
+                && let Some(Typ::Named(name)) = typ
+                && let Some(reference) = crate::core_ir::rust_references::decode(&name)
+            {
+                if !reference.mutable {
+                    return false;
+                }
+                writable = true;
+                typ = Some(reference.referent);
+                if let Some(count) = &mut remaining {
+                    *count -= 1;
+                }
+            }
+            if matches!(projection, Expr::Ident(_)) {
+                return writable;
+            }
+            (current, deref_limit) = match projection {
+                Expr::Field { base, .. } | Expr::Index { base, .. } => (Some(base.as_ref()), None),
+                Expr::Unary { op, expr }
+                    if matches!(
+                        op.as_str(),
+                        "*" | crate::core_ir::rust_references::VIEW_READ
+                    ) =>
+                {
+                    (Some(expr.as_ref()), Some(1))
+                }
+                Expr::Unary { op, expr } if op == crate::core_ir::rust_boxes::DEREF => {
+                    (Some(expr.as_ref()), None)
+                }
+                _ => (None, None),
+            };
+        }
+        // A temporary owns its storage for the duration of the call.
+        true
+    }
+
+    fn check_record_write(&self, base: &mut Expr, facts: &Facts, env: &HashMap<String, Typ>) {
+        if Self::place_projections(base)
+            .filter_map(|place| self.expr_type(place, facts, env))
+            .any(|typ| facts.is_shared_record(&typ))
+        {
+            *base = Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                    "cannot write through a shared record reference".into(),
+                )
+                .symbol(),
+            );
         }
     }
 
@@ -1148,6 +1638,132 @@ impl TypeChecker {
         } = scope;
         let mut value_type = None;
         let expected = context.expected();
+        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+            && let Some(text) = crate::compiler::rust_front::integer_parse::first_line_source(expr)
+            && self.expr_type(text, facts, env)
+                == Some(crate::core_ir::rust_references::shared_str())
+        {
+            *expr = Expr::Call {
+                callee: Box::new(Expr::Ident(
+                    crate::compiler::rust_front::integer_parse::FIRST_LINE.into(),
+                )),
+                args: vec![std::mem::replace(text, Expr::UnitLit)],
+            };
+        }
+        // An empty slice has no first element to infer from. Materialize its
+        // destination type before place lowering spills the borrowed literal.
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Some(Typ::Named(destination)) = expected
+            && let Some(reference) = crate::core_ir::rust_references::decode(destination)
+            && !reference.mutable
+            && matches!(reference.referent, Typ::Array(_))
+            && let Expr::Unary { op, expr: place } = expr
+            && op == crate::core_ir::rust_references::SHARED_VALUE
+            && let Expr::Call { callee, args } = place.as_ref()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+            && let [Expr::Unary { op, expr: literal }] = args.as_slice()
+            && crate::core_ir::rust_arrays::value_length(op) == Some(0)
+            && matches!(literal.as_ref(), Expr::ArrayLit(items) if items.is_empty())
+        {
+            **place = Expr::Block {
+                body: vec![Stmt::Let(
+                    "#empty-slice".into(),
+                    Some(reference.referent),
+                    Expr::ArrayLit(vec![]),
+                )],
+                result: Some(Box::new(Expr::Ident("#empty-slice".into()))),
+            };
+        }
+        // Keep the dereference visible so place lowering stages a temporary
+        // Box once, before reading its allocation address.
+        let borrow_box = |receiver| Expr::Unary {
+            op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+            expr: Box::new(crate::core_ir::rust_boxes::dereference(receiver)),
+        };
+        // Resolve before arguments can move a borrowed field or index stores
+        // spill their base and lose the shared receiver's source proof.
+        if let Expr::Call { callee, args } = expr
+            && facts.unary_methods.is_none()
+            && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_ref"))
+            && let [receiver] = args.as_slice()
+            && let Some(receiver) = self.expr_type(receiver, facts, env)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+            && let Some(payload) = crate::core_ir::rust_boxes::payload(owner)
+            && facts.is_record(&payload)
+            && facts.implementations_of(owner, "as_ref").is_empty()
+        {
+            *expr = borrow_box(args.remove(0));
+        }
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
+            && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
+            && let Some(reference) = crate::core_ir::rust_references::decode(&reference)
+            && let Typ::Named(owner) = &reference.referent
+            && facts.is_record(&reference.referent)
+        {
+            // Projecting or reborrowing a record keeps its address. A value
+            // read needs a proven copy, never a scalar load of its first field.
+            if matches!(context, ValueContext::Place) {
+                *op = crate::core_ir::rust_references::VIEW_READ.into();
+            } else {
+                *expr = std::mem::replace(inner.as_mut(), Expr::UnitLit);
+                facts.copy_enum(owner, expr);
+            }
+        }
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
+            && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
+            && let Some(reference) = crate::core_ir::rust_references::decode(&reference)
+            && let Typ::Named(name) = &reference.referent
+            && let Some(fields) = rust_options::fields(name)
+        {
+            use crate::core_ir::type_proofs::ResolutionFailure;
+            let copy_scalar = |typ: &Typ| match typ {
+                Typ::Int | Typ::Bool => true,
+                Typ::Named(n) => crate::core_ir::rust_integer_type_name(n).is_some(),
+                _ => false,
+            };
+            let failure = if context.destination()
+                && expected.is_some_and(|dest| dest != &reference.referent)
+            {
+                Some(ResolutionFailure::Invalid(
+                    "borrowed Option copy disagrees with its destination".into(),
+                ))
+            } else if !matches!(inner.as_ref(), Expr::Ident(_))
+                || matches!(context, ValueContext::Place)
+                || !fields.iter().all(|(_, typ)| copy_scalar(typ))
+            {
+                Some(ResolutionFailure::Unsupported(
+                    "borrowed Option copy requires a named reference and a proven Copy scalar"
+                        .into(),
+                ))
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                *expr = Expr::Ident(failure.symbol());
+                return ResolvedValue {
+                    typ: Some(failure.typ()),
+                    c_kind: None,
+                    values: None,
+                };
+            }
+            // A scalar load would turn the tag into the address used by match.
+            *expr = Expr::StructInit {
+                name: name.clone(),
+                fields: fields
+                    .into_iter()
+                    .map(|(name, _)| {
+                        let field = Expr::Field {
+                            base: inner.clone(),
+                            name: name.clone(),
+                        };
+                        (name, field)
+                    })
+                    .collect(),
+            };
+        }
         if let Expr::Unary { op, expr: inner } = expr
             && op == "*"
             && self
@@ -1160,7 +1776,9 @@ impl TypeChecker {
         }
         if !matches!(context, ValueContext::Place)
             && matches!(self.expr_type(expr, facts, env), Some(Typ::Named(name)) if crate::core_ir::rust_boxes::payload(&name).is_some())
-            && self.borrowed_place(expr, facts, env)
+            && Self::place_projections(expr)
+                .filter_map(|place| self.expr_type(place, facts, env))
+                .any(|typ| crate::core_ir::rust_references::has_reference_proof(&typ))
         {
             let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                 "cannot move a Box through a borrowed reference".into(),
@@ -1203,13 +1821,58 @@ impl TypeChecker {
         if let Some(expected) = expected
             && let Some(actual) = self.expr_type(expr, facts, env)
         {
-            crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
+            // The runtime layout alone cannot distinguish `&Row` from `Row`
+            // or `&mut Row`. Check the source proof on actual transfer edges.
+            if context.destination()
+                && let Typ::Named(name) = expected
+                && ((facts.is_record(expected)
+                    && crate::core_ir::rust_references::has_reference_proof(&actual))
+                    || (facts.is_shared_record(&actual)
+                        && crate::core_ir::rust_references::decode(name)
+                            .is_some_and(|r| r.mutable)))
+            {
+                *expr = Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        "cannot use a shared record reference as an owned or mutable record".into(),
+                    )
+                    .symbol(),
+                );
+            } else if context.destination()
+                && crate::core_ir::rust_references::has_reference_proof(expected)
+                && matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name.ends_with(crate::core_ir::rust_references::COPY_ENUM)))
+            {
+                *expr = Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        "an explicitly dereferenced enum is a value, not a reference".into(),
+                    )
+                    .symbol(),
+                );
+            } else {
+                crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
+            }
         }
         let mut scoped_result = None;
+        let mut live = Vec::new();
         let mut resolved_arguments = None;
         let mut resolved_callee = None;
         let mut resolved_operands = None;
         let mut resolved_values = None;
+        if facts.unary_methods.is_none()
+            && let Some(loop_count) = rust_arrays::filtered_count(self, expr, facts, env)
+        {
+            *expr = loop_count;
+        }
+        // Adapter shortcuts can erase a call while resolving the receiver. Only
+        // a direct iter().count() may use the original sequence's length.
+        let direct_iter_count = matches!(expr, Expr::Call { callee, args }
+        if matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("count"))
+            && match args.as_slice() {
+                [Expr::Call { callee, args }] => args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("iter")),
+                // Range receivers already carry the shared iterator proof.
+                [Expr::Unary { op, .. }] => op == crate::core_ir::rust_references::ITER_SHARED,
+                _ => false,
+            });
         let argument_contexts = if policy.floats() {
             rust_floats::argument_contexts(self, expr, expected, facts, env, policy)
         } else {
@@ -1296,7 +1959,7 @@ impl TypeChecker {
                     types.push(None);
                 }
             }
-            let live: Vec<_> = arms
+            live = arms
                 .iter()
                 .zip(&types)
                 .filter(|(arm, _)| !crate::core_ir::expr_diverges(&arm.value))
@@ -1310,6 +1973,7 @@ impl TypeChecker {
                 })
                 .or_else(|| rust_arrays::join_types(&live))
                 .or_else(|| rust_floats::join_types(&live))
+                .or_else(|| policy.vector_join(&live))
                 .or_else(|| crate::core_ir::match_value_type(arms, types.clone())),
             );
             resolved_operands = Some(types);
@@ -1356,7 +2020,7 @@ impl TypeChecker {
                 && !policy.callables()
                 && matches!(ret, Typ::Generic(name) if name == "_")
                 && params.iter().all(|(_, typ)| resolved_closure_type(typ))
-                && let Some(inferred) = self.infer_closure_return(body, facts, &initial)
+                && let Some(inferred) = self.infer_closure_return(body, facts, &initial, false)
             {
                 *ret = inferred;
             }
@@ -1386,6 +2050,53 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            if policy == ResolvePolicy::RustGenericArguments && matches!(op.as_str(), "==" | "!=") {
+                use crate::core_ir::rust_references::TextPlace::{self, Str, StrRef, StringRef};
+                let infer = |value: &Expr| self.expr_type(value, facts, env);
+                if let (Some((a, x)), Some((b, y))) = (
+                    TextPlace::operand(lhs, left.typ.as_ref(), &infer),
+                    TextPlace::operand(rhs, right.typ.as_ref(), &infer),
+                ) {
+                    if matches!(
+                        (a, b),
+                        (TextPlace::InvalidDeref, _)
+                            | (_, TextPlace::InvalidDeref)
+                            | (TextPlace::String, StringRef)
+                            | (StringRef, TextPlace::String)
+                            | (Str, StringRef | StrRef)
+                            | (StringRef | StrRef, Str)
+                    ) {
+                        let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "incompatible Rust text comparison operands".into(),
+                        );
+                        *expr = Expr::Ident(failure.symbol());
+                        return ResolvedValue {
+                            typ: Some(failure.typ()),
+                            c_kind: None,
+                            values: None,
+                        };
+                    }
+                    if !std::ptr::eq(x, lhs.as_ref()) || !std::ptr::eq(y, rhs.as_ref()) {
+                        let equal = Expr::Call {
+                            callee: Box::new(Expr::Ident("str-eq".into())),
+                            args: vec![x.clone(), y.clone()],
+                        };
+                        *expr = if op == "!=" {
+                            Expr::Unary {
+                                op: "!".into(),
+                                expr: Box::new(equal),
+                            }
+                        } else {
+                            equal
+                        };
+                        return ResolvedValue {
+                            typ: Some(Typ::Bool),
+                            c_kind: None,
+                            values: None,
+                        };
+                    }
+                }
+            }
             c_operands = [left.c_kind, right.c_kind];
             resolved_operands = Some(vec![left.typ, right.typ]);
             if !policy.arrays() {
@@ -1448,7 +2159,16 @@ impl TypeChecker {
                 }
             }
         } else if let Expr::Unary { op, expr } = expr {
-            let operand = if crate::core_ir::rust_references::value_kind(op).is_some()
+            let operand = if policy == ResolvePolicy::RustGenericArguments
+                && matches!(
+                    op.as_str(),
+                    "*" | crate::core_ir::rust_references::VIEW_READ
+                )
+                && !matches!(context, ValueContext::Place)
+                && matches!(expr.as_ref(), Expr::Call { .. })
+            {
+                ValueContext::ReadReference
+            } else if crate::core_ir::rust_references::value_kind(op).is_some()
                 || matches!(
                     op.as_str(),
                     "*" | crate::core_ir::rust_boxes::DEREF
@@ -1476,6 +2196,19 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            if op == crate::core_ir::rust_references::MUTABLE_VALUE {
+                match expr.as_mut() {
+                    Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                        self.check_record_write(base, facts, env);
+                    }
+                    Expr::Unary { op, expr }
+                        if op == crate::core_ir::rust_references::VIEW_READ =>
+                    {
+                        self.check_record_write(expr, facts, env);
+                    }
+                    _ => {}
+                }
+            }
             let inner = resolved.c_kind;
             if crate::core_ir::rust_arrays::value_length(op).is_some() {
                 resolved_values = resolved.values;
@@ -1519,7 +2252,7 @@ impl TypeChecker {
             if policy == ResolvePolicy::CValues {
                 c_kind = CIntegerKind::common(left.c_kind, right.c_kind);
             }
-            let live: Vec<_> = [
+            live = [
                 (&**then_expr, left.typ.clone()),
                 (&**else_expr, right.typ.clone()),
             ]
@@ -1535,6 +2268,7 @@ impl TypeChecker {
                 })
                 .or_else(|| rust_arrays::join_types(&live))
                 .or_else(|| rust_floats::join_types(&live))
+                .or_else(|| policy.vector_join(&live))
                 .or_else(|| {
                     crate::core_ir::conditional_type(
                         then_expr,
@@ -1640,7 +2374,9 @@ impl TypeChecker {
                 },
             );
             resolved_callee = Some(callee_value.typ);
-            let mut argument_types = Vec::with_capacity(args.len());
+            let arity = args.len();
+            let mut destinations = params.as_deref();
+            let mut argument_types = Vec::with_capacity(arity);
             for (index, arg) in args.iter_mut().enumerate() {
                 let destination = if let Some(planned) = argument_contexts
                     .as_ref()
@@ -1650,8 +2386,7 @@ impl TypeChecker {
                     // generic slot; do not replace it with a Generic<T> context.
                     planned.clone()
                 } else {
-                    params
-                        .as_ref()
+                    destinations
                         .and_then(|params| params.get(index))
                         .map(|(_, typ)| typ.clone())
                 };
@@ -1671,7 +2406,12 @@ impl TypeChecker {
                         }
                     })
                     .or(destination);
-                let context = if borrow {
+                let context = if borrow
+                    || (index == 0
+                        && matches!(callee.as_ref(), Expr::Ident(name)
+                            if crate::core_ir::rust_arrays::is_byte_copy(name)
+                                || crate::core_ir::rust_arrays::slice_arity(name).is_some()))
+                {
                     ValueContext::Place
                 } else if inline_const {
                     // Compile-time payloads are not runtime transfer edges.
@@ -1700,17 +2440,44 @@ impl TypeChecker {
                         context,
                     },
                 );
+                // A dot call's receiver determines the remaining destinations.
+                // In particular, Some(&mut row) can coerce at construction, but
+                // an already constructed Option<&mut Row> cannot be forwarded.
+                if index == 0
+                    && arity > 1
+                    && policy.destinations()
+                    && destinations.is_none()
+                    && let Expr::Ident(name) = callee.as_ref()
+                    && let Some(method) = crate::core_ir::receiver_name(name)
+                    && let Some(receiver) = resolved.typ.as_ref()
+                    && let Some(owner) =
+                        crate::core_ir::rust_references::receiver_identity(receiver)
+                    && let Some(owner) =
+                        crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+                    && let RankedProviders::Unique { target, .. } =
+                        facts.rank_method_providers(receiver, owner, method)
+                    && facts.generic_parameters[target].is_empty()
+                    && let Some((parameters, _)) = facts.function_signature(target)
+                    && parameters.len() == arity
+                {
+                    destinations = Some(parameters);
+                }
                 argument_types.push(resolved.typ);
             }
             resolved_arguments = Some(argument_types);
         } else if let Expr::StructInit { name, fields } = expr {
-            let schema = expected
+            let mut schema = expected
                 .and_then(|typ| match typ {
                     Typ::Named(name) => crate::core_ir::tuples::fields(name),
                     _ => None,
                 })
                 .or_else(|| facts.structs.get(name).cloned())
                 .or_else(|| crate::core_ir::tuples::fields(name));
+            if let Some([_, (_, payload)]) = schema.as_deref_mut()
+                && let Some(storage) = rust_options::inactive_borrow(name, fields)
+            {
+                *payload = storage;
+            }
             let tuple = crate::core_ir::tuples::fields(name).is_some();
             let mut values = Vec::with_capacity(fields.len());
             let nominal_name = name.clone();
@@ -1782,13 +2549,45 @@ impl TypeChecker {
                     resolved.typ
                 });
             }
-            scoped_result = Some(Some(Typ::Array(Box::new(
-                values
-                    .first()
-                    .cloned()
-                    .unwrap_or(Some(Typ::Void))
-                    .unwrap_or(Typ::Generic("_".into())),
-            ))));
+            let first = values.first().cloned().unwrap_or(Some(Typ::Void));
+            // Before fixed-array erasure, [..] carries its own length wrapper.
+            // A bare Rust literal is vec![..]; keep every element's source type
+            // so a later branch or Some cannot hide a conflicting final item.
+            scoped_result = Some(Some(
+                if policy.destinations()
+                    && !matches!(
+                        policy,
+                        ResolvePolicy::RustFloatLower
+                            | ResolvePolicy::RustCallables { lower: true, .. }
+                    )
+                {
+                    let initial = match expected {
+                        Some(Typ::Vector(item)) if resolved_closure_type(item) => {
+                            Some((**item).clone())
+                        }
+                        _ => first,
+                    };
+                    let item = values.iter().try_fold(initial, |selected, actual| {
+                        match (selected, actual) {
+                            (_, Some(Typ::Void)) => {
+                                Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                    "Rust vector of unit values has no element storage".into(),
+                                ))
+                            }
+                            (Some(left), Some(right)) => {
+                                rust_arrays::merge_element(&left, right, values.len()).map(Some)
+                            }
+                            _ => Ok(None),
+                        }
+                    });
+                    Typ::Vector(Box::new(match item {
+                        Ok(item) => item.unwrap_or_else(|| Typ::Generic("_".into())),
+                        Err(proof) => proof.typ(),
+                    }))
+                } else {
+                    Typ::Array(Box::new(first.unwrap_or_else(|| Typ::Generic("_".into()))))
+                },
+            ));
             resolved_values = Some(values);
         } else if let Expr::Field { base, .. } = expr {
             self.resolve_typed_expr_context(
@@ -1818,6 +2617,509 @@ impl TypeChecker {
                 self.resolve_typed_expr(child, facts, env, policy, return_type);
             });
         }
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Expr::Call { callee, args } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("to_le_bytes"))
+            && let [word] = args.as_mut_slice()
+            && let Some([source]) = resolved_arguments.as_deref()
+            && let Some(bytes) = rust_arrays::little_endian_array(word, source)
+        {
+            *expr = bytes;
+        }
+        // A fresh shared array is disjoint from the vector. Keep it as one
+        // operand so every element is evaluated before the header can grow.
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::receiver_name(name) == Some("extend_from_slice")
+            && let Some([Some(Typ::Vector(element)), _]) = resolved_arguments.as_deref()
+            && crate::core_ir::rust_arrays::scalar(element)
+            && let [_, source] = args.as_mut_slice()
+            && let Expr::Unary { op, expr: borrow } = source
+            && op == crate::core_ir::rust_references::SHARED_VALUE
+            && let Expr::Call {
+                callee: marker,
+                args: places,
+            } = borrow.as_mut()
+            && matches!(marker.as_ref(), Expr::Ident(id) if id == crate::core_ir::BORROW)
+            && let [Expr::Unary { op, expr: literal }] = places.as_mut_slice()
+            && let Some(length) = crate::core_ir::rust_arrays::value_length(op)
+            && let Expr::ArrayLit(items) = literal.as_ref()
+        {
+            use crate::core_ir::type_proofs::ResolutionFailure;
+            if !name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE) {
+                *name = ResolutionFailure::Invalid(
+                    "extend_from_slice requires a mutable vector".into(),
+                )
+                .symbol();
+            } else if let Err(failure) = items.iter().try_for_each(|item| {
+                let actual =
+                    rust_arrays::source_element_type(self, item, facts, env).ok_or_else(|| {
+                        ResolutionFailure::Unsupported(
+                            "extend_from_slice requires known element types".into(),
+                        )
+                    })?;
+                rust_arrays::merge_element(element, &actual, length).map(|_| ())
+            }) {
+                *name = failure.symbol();
+            } else {
+                *name = "vector-extend".into();
+                *source = std::mem::replace(literal.as_mut(), Expr::UnitLit);
+            }
+        }
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::rust_arrays::is_byte_copy(name)
+        {
+            if let Some(copy) = resolved_arguments
+                .as_deref()
+                .and_then(|types| rust_arrays::byte_copy(name, args, types))
+            {
+                *expr = copy;
+            } else {
+                // Keep the operands so their independent source errors survive.
+                *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust range indexing requires source-owned slice views",
+                );
+            }
+        }
+        // A vec! binding can still be Vec<_> until ordinary vector inference.
+        if matches!(
+            policy,
+            ResolvePolicy::Ordinary | ResolvePolicy::ClosureInfer
+        ) && facts.unary_methods.is_none()
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::rust_arrays::slice_arity(name).is_some()
+            && args
+                .first()
+                .and_then(|base| self.expr_type(base, facts, env))
+                .and_then(|base| crate::core_ir::rust_arrays::slice_type(name, base))
+                .is_none()
+        {
+            *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                "Rust range indexing requires source-owned slice views",
+            );
+        }
+        // Generic calls need the shared str proof before source types are erased.
+        // A generic receiver may only become concrete after specialization.
+        if matches!(
+            policy,
+            ResolvePolicy::RustGenericArguments | ResolvePolicy::RustCallables { lower: false, .. }
+        ) && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some(method @ ("trim" | "clone")) = crate::core_ir::receiver_name(name)
+            && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
+            && crate::core_ir::string_view(receiver)
+        {
+            use crate::core_ir::{rust_arrays, rust_references, type_proofs::ResolutionFailure};
+            let range = matches!(&args[0], Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(op) if rust_arrays::slice_arity(op).is_some()));
+            if method == "clone" {
+                // String::clone through &String produces an owned copy. Cloning
+                // &str instead would only duplicate its reference.
+                if args.len() == 1
+                    && (*receiver == Typ::String
+                        || matches!(receiver, Typ::Named(source) if rust_references::decode(source)
+                            .is_some_and(|r| r.referent == Typ::String)))
+                {
+                    *name = rust_arrays::SLICE_FROM.into();
+                    args.push(Expr::IntLit(0));
+                }
+            } else if args.len() == 1 && (rust_references::shared_view(receiver) || range) {
+                *name = rust_arrays::TRIM.into();
+                *expr = Expr::Unary {
+                    op: rust_references::SHARED_VALUE.into(),
+                    expr: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                };
+            } else {
+                *name = ResolutionFailure::Unsupported(
+                    "Rust str::trim requires a borrowed string and no arguments".into(),
+                )
+                .symbol();
+            }
+        }
+        // Some(match ...) needs arm types before the callable pass checks and
+        // removes the text-pattern marker. Preserve the actual scrutinee type.
+        if policy == ResolvePolicy::RustGenericArguments
+            && let Expr::Call { callee, .. } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT)
+            && let Some([typ]) = resolved_arguments.as_deref()
+        {
+            return ResolvedValue {
+                typ: typ.clone(),
+                c_kind,
+                values: None,
+            };
+        }
+        // unwrap_or needs the borrowed payload now. Leave pattern validation and
+        // lowering to the callable pass, which also checks competing methods.
+        if policy == ResolvePolicy::RustGenericArguments
+            && let Expr::Call { callee, .. } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && matches!(
+                crate::core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+                Some("strip_prefix" | "strip_suffix")
+            )
+            && let Some([Some(receiver), _]) = resolved_arguments.as_deref()
+            && crate::core_ir::string_view(receiver)
+        {
+            return ResolvedValue {
+                typ: Some(rust_options::typ(
+                    crate::core_ir::rust_references::shared_str(),
+                )),
+                c_kind,
+                values: None,
+            };
+        }
+        // Resolve while arguments still retain their source references, before place spills.
+        if let ResolvePolicy::RustCallables {
+            lower: false,
+            word64,
+        } = policy
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+        {
+            use crate::core_ir::{
+                self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
+            };
+            let shared_text =
+                |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
+            let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
+            // A trait method on String can win before dereferencing to str.
+            let competing_text_method = |receiver: &Typ, method: &str| {
+                facts.functions.iter().any(|(target, (params, _))| {
+                    target
+                        .rsplit_once("::")
+                        .is_some_and(|(_, name)| name == method)
+                        && matches!(params.first(), Some((arg, typ))
+                        if arg == "self" && (typ.canonical() == Typ::String
+                            || rust_trait_methods::receiver_rank(receiver, typ).is_some()))
+                })
+            };
+            if name == crate::compiler::rust_front::MATCH_TEXT {
+                // String and &str have the same storage, but a literal pattern
+                // accepts only the latter. Check before erasing references.
+                let text = rust_references::shared_str();
+                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text) {
+                    *expr = args.remove(0);
+                } else {
+                    *name = ResolutionFailure::unsupported_symbol(
+                        "Rust text patterns require a proven &str scrutinee",
+                    );
+                }
+                return ResolvedValue {
+                    typ: Some(text),
+                    c_kind,
+                    values: None,
+                };
+            }
+            let hex = name == crate::compiler::rust_front::FORMAT_HEX;
+            if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
+                // The enclosing concat copies text. Never dispatch an arbitrary
+                // Display or ToString implementation on a lookalike type.
+                if !hex
+                    && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
+                {
+                    *expr = args.remove(0);
+                } else if let Some([Some(Typ::Named(source)), rest @ ..]) =
+                    resolved_arguments.as_deref()
+                    && rest.len() == usize::from(hex)
+                    && let Some(kind) = core_ir::rust_integer_type_name(source)
+                    && (word64 || !matches!(kind, "i64" | "u64"))
+                    && (!hex || kind.starts_with('u'))
+                {
+                    // The decimal formatter is signed. Hex and full-width
+                    // unsigned decimals use a helper with a single word input.
+                    if hex
+                        || matches!(
+                            (kind, word64),
+                            ("usize", _) | ("u64", true) | ("u32", false)
+                        )
+                    {
+                        use crate::compiler::rust_front::integer_parse::{USIZE_HEX, USIZE_TEXT};
+                        *name = if hex { USIZE_HEX } else { USIZE_TEXT }.into();
+                        if kind != "usize" {
+                            let value = std::mem::replace(&mut args[0], Expr::UnitLit);
+                            args[0] = Expr::Unary {
+                                op: "rust-integer-value-usize".into(),
+                                expr: Box::new(Expr::Unary {
+                                    op: "numeric-cast-usize".into(),
+                                    expr: Box::new(value),
+                                }),
+                            };
+                        }
+                    } else {
+                        *name = "to-string".into();
+                    }
+                } else {
+                    *name = ResolutionFailure::Unsupported(
+                        "Rust format! requires a proven text or supported integer operand".into(),
+                    )
+                    .symbol();
+                }
+            } else if name == crate::compiler::rust_front::STRING_FROM {
+                // Preserve From<T> for T as a move. A shared input instead
+                // needs the same fresh string storage as str::to_string.
+                match resolved_arguments.as_deref() {
+                    Some([Some(Typ::String)]) => *expr = args.remove(0),
+                    Some(types) if borrowed_string(types) => {
+                        *name = rust_arrays::SLICE_FROM.into();
+                        args.push(Expr::IntLit(0));
+                    }
+                    _ => {
+                        *name = ResolutionFailure::Unsupported(
+                            "String::from requires one proven text argument".into(),
+                        )
+                        .symbol();
+                    }
+                }
+            } else if let Some(method) = core_ir::receiver_name(name)
+                && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
+                && let Some((lookup, typ)) =
+                    rust_options::slice_lookup(receiver, method, args, &|name| {
+                        facts.structs.get(name).cloned()
+                    })
+            {
+                *expr = if context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&typ, expected)
+                {
+                    Expr::Ident(failure.symbol())
+                } else {
+                    lookup
+                };
+                return ResolvedValue {
+                    typ: Some(typ),
+                    c_kind,
+                    values: None,
+                };
+            } else if core_ir::receiver_name(name) == Some("join")
+                && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
+                && let Some(Typ::Array(element)) =
+                    rust_arrays::slice_type(rust_arrays::SLICE_FROM, receiver.clone())
+            {
+                if core_ir::string_view(&element) && borrowed_string(rest) {
+                    // A whole array or vector uses the same checked view as `items[..]`.
+                    if !matches!(&args[0], Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(slice)
+                            if slice != rust_arrays::TO_VEC && rust_arrays::slice_arity(slice).is_some()))
+                    {
+                        let base = std::mem::replace(&mut args[0], Expr::UnitLit);
+                        args[0] = Expr::Call {
+                            callee: Box::new(Expr::Ident(rust_arrays::SLICE_FROM.into())),
+                            args: vec![base, Expr::IntLit(0)],
+                        };
+                    }
+                    *name = rust_arrays::JOIN_STRINGS.into();
+                } else {
+                    *name = ResolutionFailure::Unsupported(
+                        "Rust slice::join requires strings and one borrowed string separator"
+                            .into(),
+                    )
+                    .symbol();
+                }
+            } else if core_ir::receiver_name(name) == Some("replace")
+                && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
+                && core_ir::string_view(receiver)
+            {
+                if competing_text_method(receiver, "replace")
+                    || !(receiver == &Typ::String || shared_text(receiver))
+                    || !matches!(rest, [Some(pattern), Some(replacement)]
+                        if shared_text(pattern) && shared_text(replacement))
+                {
+                    *name = ResolutionFailure::Unsupported(
+                        "Rust str::replace requires a proven text receiver and two borrowed strings".into(),
+                    )
+                    .symbol();
+                } else if context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&Typ::String, expected)
+                {
+                    *name = failure.symbol();
+                } else {
+                    if receiver == &Typ::String {
+                        args[0] = Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                        };
+                    }
+                    *name = crate::compiler::rust_front::integer_parse::REPLACE.into();
+                }
+                return ResolvedValue {
+                    typ: Some(Typ::String),
+                    c_kind,
+                    values: None,
+                };
+            } else if let Some(
+                method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
+                | "strip_suffix" | "split_once" | "rsplit_once"),
+            ) = core_ir::receiver_name(name)
+                .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
+                && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
+                && core_ir::string_view(receiver)
+            {
+                let characters = name.starts_with(core_ir::RUST_CHAR_PATTERN);
+                if characters && competing_text_method(receiver, method) {
+                    *name = ResolutionFailure::unsupported_symbol(
+                        "Rust character search has a competing receiver method",
+                    );
+                } else if matches!(method, "contains" | "starts_with" | "ends_with")
+                    && context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&Typ::Bool, expected)
+                {
+                    *name = failure.symbol();
+                } else if characters
+                    && args.len() > 2
+                    && matches!(method, "contains" | "starts_with" | "ends_with")
+                {
+                    // Evaluate the receiver once. Keep the tests flat even for long arrays.
+                    let op = format!("str-{}", method.replace('_', "-"));
+                    let mut text = args.remove(0);
+                    if receiver == &Typ::String {
+                        text = Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(text),
+                        };
+                    }
+                    let mut body = vec![
+                        Stmt::Let(
+                            "#pattern-text".into(),
+                            Some(rust_references::shared_str()),
+                            text,
+                        ),
+                        Stmt::Let("#matched".into(), Some(Typ::Bool), Expr::BoolLit(false)),
+                    ];
+                    for ch in args.drain(..) {
+                        body.push(Stmt::Assign(
+                            "#matched".into(),
+                            Expr::Binary {
+                                op: "||".into(),
+                                lhs: Box::new(Expr::Ident("#matched".into())),
+                                rhs: Box::new(Expr::Call {
+                                    callee: Box::new(Expr::Ident(op.clone())),
+                                    args: vec![Expr::Ident("#pattern-text".into()), ch],
+                                }),
+                            },
+                        ));
+                    }
+                    *expr = Expr::Block {
+                        body,
+                        result: Some(Box::new(Expr::Ident("#matched".into()))),
+                    };
+                    return ResolvedValue {
+                        typ: Some(Typ::Bool),
+                        c_kind,
+                        values: None,
+                    };
+                } else if args.len() != 2 || !(characters || borrowed_string(patterns)) {
+                    *name = ResolutionFailure::Unsupported(format!(
+                        "Rust str::{method} requires one borrowed string or character literal"
+                    ))
+                    .symbol();
+                } else if matches!(method, "split_once" | "rsplit_once") {
+                    let typ = rust_options::typ(rust_options::split_pair());
+                    if context.destination()
+                        && let Some(failure) =
+                            rust_generics::proven_operator_result_failure(&typ, expected)
+                    {
+                        *name = failure.symbol();
+                    } else {
+                        if receiver == &Typ::String {
+                            args[0] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                            };
+                        }
+                        args.push(Expr::BoolLit(method == "rsplit_once"));
+                        *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
+                    }
+                    return ResolvedValue {
+                        typ: Some(typ),
+                        c_kind,
+                        values: None,
+                    };
+                } else if matches!(method, "strip_prefix" | "strip_suffix") {
+                    let (stripped, typ) = rust_options::strip_str(
+                        method == "strip_prefix",
+                        args.remove(0),
+                        args.remove(0),
+                    );
+                    *expr = if context.destination()
+                        && let Some(failure) =
+                            rust_generics::proven_operator_result_failure(&typ, expected)
+                    {
+                        Expr::Ident(failure.symbol())
+                    } else {
+                        stripped
+                    };
+                    return ResolvedValue {
+                        typ: Some(typ),
+                        c_kind,
+                        values: None,
+                    };
+                } else {
+                    *name = format!("str-{}", method.replace('_', "-"));
+                }
+            } else if core_ir::receiver_name(name) == Some("to_vec")
+                && let Some([Some(receiver)]) = resolved_arguments.as_deref()
+                && let Some(result) = rust_arrays::slice_type(rust_arrays::TO_VEC, receiver.clone())
+            {
+                // A slice copy cannot change element widths or turn borrows into
+                // owned values. Both can look identical after normalization.
+                *name = if context.destination()
+                    && rust_generics::proven_operator_result_failure(&result, expected).is_some()
+                {
+                    ResolutionFailure::Invalid(
+                        "slice to_vec element type disagrees with its destination".into(),
+                    )
+                    .symbol()
+                } else if rust_floats::has_weak_float(&result) {
+                    // The float pass cannot infer a borrowed source's rounding
+                    // from the owned vector after the receiver was spilled.
+                    ResolutionFailure::Unsupported(
+                        "slice to_vec requires a proven float width".into(),
+                    )
+                    .symbol()
+                } else {
+                    // The copy itself borrows this place. Consume only an
+                    // immediate shared receiver, never a stored Vec reference.
+                    while let Expr::Unary { op, expr } = &mut args[0]
+                        && op == rust_references::SHARED_VALUE
+                        && let Expr::Call {
+                            callee,
+                            args: inner,
+                        } = expr.as_mut()
+                        && matches!(callee.as_ref(), Expr::Ident(name) if name == core_ir::BORROW)
+                        && inner.len() == 1
+                    {
+                        args[0] = inner.remove(0);
+                    }
+                    rust_arrays::TO_VEC.into()
+                };
+            } else if matches!(
+                name.as_str(),
+                core_ir::INDEX_ASSIGN_VALUE_FIRST
+                    | core_ir::INDEX_MODIFY_VALUE_FIRST
+                    | core_ir::INDEX_MODIFY_PLACE_FIRST
+            ) && let Some(base) = args.first_mut()
+            {
+                self.check_record_write(base, facts, env);
+                if let Some(Typ::Named(base)) = self.expr_type(base, facts, env)
+                    && let Some(reference) = rust_references::decode(&base)
+                    && !reference.mutable
+                    && matches!(reference.referent, Typ::Array(_))
+                {
+                    *name = ResolutionFailure::Invalid(
+                        "cannot write through a shared Rust slice".into(),
+                    )
+                    .symbol();
+                }
+            }
+        }
         if policy == ResolvePolicy::RustTraitMethods
             && let Some(typ) = rust_trait_methods::bind_call(
                 expr,
@@ -1837,9 +3139,29 @@ impl TypeChecker {
         });
         if let Some(typ) = resolved_arguments.as_deref().and_then(|arguments| {
             crate::core_ir::rust_boxes::constructor(expr, expected, arguments).or_else(|| {
-                crate::core_ir::rust_options::constructor(expr, expected, arguments, &|name| {
-                    facts.structs.get(name).cloned()
-                })
+                // The early operator walk has no field or local destination. It must
+                // not freeze Some(item) as Option<item> before fn-pointer coercion.
+                if !policy.destinations() {
+                    return None;
+                }
+                if let [Some(actual)] = arguments
+                    && matches!(expr, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME))
+                    && let Some(Typ::Named(name)) = expected
+                    && let Some(payload) = rust_options::payload(name)
+                    && rust_callables::signature(&payload).is_some()
+                    && let Some(failure) = rust_callables::agreement(&payload, actual)
+                {
+                    *expr = Expr::Ident(failure.symbol());
+                    return Some(failure.typ());
+                }
+                rust_options::constructor(
+                    expr,
+                    expected,
+                    arguments,
+                    policy == ResolvePolicy::RustGenericArguments,
+                    &|name| facts.structs.get(name).cloned(),
+                )
             })
         }) {
             return ResolvedValue {
@@ -1876,7 +3198,7 @@ impl TypeChecker {
             let typ = rust_callables::finish(
                 self,
                 expr,
-                context.destination().then_some(expected).flatten(),
+                context,
                 facts,
                 env,
                 &ResolvedInputs {
@@ -1897,6 +3219,35 @@ impl TypeChecker {
             };
         }
         if policy == ResolvePolicy::RustGenericArguments {
+            if live.iter().any(Option::is_none)
+                && let Some(option @ Typ::Named(name)) = live.iter().flatten().next()
+                && rust_options::payload(name).is_some()
+                && rust_generics::owned_type(option, 0)
+                && live.iter().flatten().all(|typ| typ == option)
+            {
+                let mut types = live.iter();
+                let mut resolve = |value: &mut Expr| {
+                    crate::core_ir::expr_diverges(value)
+                        || types.next().is_some_and(Option::is_some)
+                        || rust_options::resolve_none_tail(value, option, &|name| {
+                            facts.structs.get(name).cloned()
+                        })
+                };
+                let resolved = match expr {
+                    Expr::Conditional {
+                        then_expr,
+                        else_expr,
+                        ..
+                    } => resolve(then_expr) && resolve(else_expr),
+                    Expr::MatchValue { arms, .. } => {
+                        arms.iter_mut().all(|arm| resolve(&mut arm.value))
+                    }
+                    _ => false,
+                };
+                if resolved {
+                    scoped_result = Some(Some(option.clone()));
+                }
+            }
             // Affirmative source impl metadata still carries the raw Output here.
             // Resolve before numeric erasure, while ambiguous/unproven operators
             // remain available to the authoritative owned unary resolver.
@@ -1941,16 +3292,86 @@ impl TypeChecker {
                     };
                 }
             }
-            let inferred = resolved_arguments.as_deref().and_then(|arguments| {
-                rust_generics::infer_call(expr, arguments, expected, facts, env)
+            // The rigid template audit runs before ordinary method resolution.
+            // Length is known for str and slices even with symbolic elements.
+            if let Expr::Call { callee, .. } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("len"))
+                && let Some([Some(Typ::Named(name))]) = resolved_arguments.as_deref()
+                && let Some(reference) = crate::core_ir::rust_references::decode(name)
+                && !reference.mutable
+            {
+                match reference.referent {
+                    Typ::Named(name) if name == crate::core_ir::source_types::STR => {
+                        **callee = Expr::Ident("str-len".into());
+                    }
+                    Typ::Array(element)
+                        if crate::core_ir::rust_generics::is_rigid_type(&element) =>
+                    {
+                        **callee = Expr::Ident("array-len".into());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(typ) = resolved_arguments.as_deref().and_then(|args| {
+                rust_options::checked_integer_method(expr, args)
+                    .or_else(|| rust_options::then_some(expr, args))
+                    .or_else(|| rust_options::permitted_method(expr, args))
+            }) {
+                if context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&typ, expected)
+                {
+                    *expr = Expr::Ident(failure.symbol());
+                    return ResolvedValue {
+                        typ: Some(failure.typ()),
+                        c_kind,
+                        values: None,
+                    };
+                }
+                return ResolvedValue {
+                    typ: Some(typ),
+                    c_kind,
+                    values: None,
+                };
+            }
+            // A borrowed method result may be known only in this scoped pass.
+            // Keep the call intact for the ordinary owned string copy below.
+            if let Expr::Call { callee, .. } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::STRING_FROM || crate::core_ir::receiver_name(name) == Some("to_string"))
+                && let Some([Some(receiver)]) = resolved_arguments.as_deref()
+                && crate::core_ir::string_view(receiver)
+            {
+                scoped_result = Some(Some(Typ::String));
+            }
+            let inferred = resolved_arguments.as_deref_mut().and_then(|arguments| {
+                if let Some(result) = rust_generics::bind_method(expr, arguments, facts) {
+                    scoped_result = Some(Some(result));
+                }
+                rust_generics::infer_call(expr, arguments, context, facts, env)
             });
-            let typ = match inferred {
+            let mut typ = match inferred {
                 Some(Ok((arguments, result))) => {
                     if let Expr::Call { callee, .. } = expr {
-                        **callee = Expr::Unary {
-                            op: crate::core_ir::rust_generics::inferred_arguments(&arguments),
-                            expr: Box::new(std::mem::replace(callee.as_mut(), Expr::UnitLit)),
-                        };
+                        match callee.as_mut() {
+                            Expr::Ident(_) => {
+                                **callee = Expr::Unary {
+                                    op: crate::core_ir::rust_generics::inferred_arguments(
+                                        &arguments,
+                                    ),
+                                    expr: Box::new(std::mem::replace(
+                                        callee.as_mut(),
+                                        Expr::UnitLit,
+                                    )),
+                                };
+                            }
+                            Expr::Unary { op, .. }
+                                if !crate::core_ir::rust_generics::is_inferred(op) =>
+                            {
+                                // Completed placeholders still count toward explicit arity.
+                                *op = crate::core_ir::rust_generics::arguments(&arguments);
+                            }
+                            _ => {}
+                        }
                     }
                     Some(result)
                 }
@@ -1965,6 +3386,100 @@ impl TypeChecker {
                     .or(resolved_call_type.clone())
                     .unwrap_or_else(|| self.expr_type(expr, facts, env)),
             };
+            if context.destination()
+                && let Some(dest) = expected
+                && crate::core_ir::string_view(dest)
+                && let Some(src) = &typ
+                && src != dest
+                && *src == crate::core_ir::rust_references::shared_str()
+            {
+                let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                    "shared Rust str cannot supply an owned String or a different borrow".into(),
+                );
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            } else if context.destination()
+                && let (Some(dest), Some(src)) = (expected, &typ)
+                && let Some(failure) = rust_options::destination_failure(dest, src, expr)
+            {
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            }
+            // Keep a contradictory branch visible even when the result is only
+            // indexed locally and never reaches a typed destination like Some.
+            if let Some(Typ::Vector(item)) = &typ
+                && let Some(proof) = crate::core_ir::type_proofs::failure_in_type(item)
+                && proof.is_invalid()
+            {
+                *expr = Expr::Ident(proof.symbol());
+            }
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(name) = callee.as_ref()
+                && crate::core_ir::receiver_name(name) == Some("and_then")
+                && let [source, Expr::Ident(callback)] = args.as_mut_slice()
+                && !env.contains_key(callback)
+                && let Some([Some(Typ::Named(receiver)), item]) = resolved_arguments.as_deref()
+                && let Some((value, result)) = rust_options::and_then(
+                    receiver,
+                    source,
+                    callback,
+                    item.as_ref(),
+                    facts.functions.get(callback).map(|(_, result)| result),
+                )
+            {
+                *expr = value;
+                typ = Some(result);
+            }
+            // Forwarded aggregates bypass their constructors. Inferred locals
+            // need the live branches even when their ordinary join failed.
+            let mut joined_tuple = None;
+            let mut sources = live.iter().flatten().chain(&typ);
+            if let Some(destination @ Typ::Named(dest)) = expected
+                .filter(|_| context.destination())
+                .or_else(|| sources.next())
+                && let Some(failure) = sources.find_map(|source| {
+                    let Typ::Named(src) = source else { return None };
+                    let left = joined_tuple.as_ref().unwrap_or(destination);
+                    if left == source {
+                        return None;
+                    }
+                    match join_aggregate_kinds(left, source) {
+                        Err(failure) => return Some(failure),
+                        Ok(Some(joined)) => {
+                            joined_tuple = Some(joined);
+                            return None;
+                        }
+                        Ok(None) => {}
+                    }
+                    let expected = rust_options::payload(dest)?;
+                    let actual = rust_options::payload(src)?;
+                    if let Some(proof) = rust_options::vector_payload_failure(&expected, &actual) {
+                        return Some(proof);
+                    }
+                    if !rust_generics::owned_type(&expected, 0)
+                        || !rust_generics::owned_type(&actual, 0)
+                        || crate::core_ir::rust_references::same_source_type(&expected, &actual)
+                    {
+                        return None;
+                    }
+                    let detail = if let (Typ::Named(left), Typ::Named(right)) = (&expected, &actual)
+                        && let Some(left) = crate::core_ir::rust_integer_type_name(left)
+                        && let Some(right) = crate::core_ir::rust_integer_type_name(right)
+                    {
+                        format!("Option payload: expected {left}, found {right}")
+                    } else {
+                        "Option payload disagrees with its source destination".into()
+                    };
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        detail,
+                    ))
+                })
+            {
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            } else if typ.is_none() && live.iter().all(Option::is_some) {
+                typ = joined_tuple;
+            }
             return ResolvedValue {
                 typ,
                 c_kind,
@@ -2080,14 +3595,6 @@ impl TypeChecker {
             };
         }
         if let Expr::Call { callee, args } = expr
-            && matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(), "Vec::new" | "std::vec::Vec::new" | "alloc::vec::Vec::new") && !facts.functions.contains_key(name))
-            && args.is_empty()
-            && !matches!(callee.as_ref(), Expr::Ident(name) if name == "Vec::new"
-                && facts.structs.keys().any(|owner| owner == "Vec" || owner.ends_with("::Vec")))
-        {
-            *expr = Expr::ArrayLit(vec![]);
-        }
-        if let Expr::Call { callee, args } = expr
             && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE)
             && !args.is_empty()
             && let Some(types) = args
@@ -2187,29 +3694,167 @@ impl TypeChecker {
             && facts.unary_methods.is_none()
             && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
             && let [value] = args.as_slice()
-            && let Some(typ) = closure_inference::argument_type(self, value, facts, env)
-            && !matches!(typ, Typ::Vector(_))
-            && !matches!(typ, Typ::Named(ref name) if crate::core_ir::tuples::fields(name).is_some())
+            // Spilling the substring before its borrow would turn &str into
+            // &String. Keep the marker until place lowering has saved the view.
+            && !(matches!(policy, ResolvePolicy::ClosureInfer | ResolvePolicy::ClosureValidate)
+                && matches!(value, Expr::Call { callee, .. }
+                    if matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some()))
+                && self.expr_type(value, facts, env) == Some(Typ::String))
+            && (matches!(value, Expr::Unary { op, .. } if crate::core_ir::rust_arrays::value_length(op) == Some(0))
+                || closure_inference::argument_type(self, value, facts, env).is_some_and(|typ| {
+                    !matches!(typ, Typ::Vector(_))
+                        && !matches!(typ, Typ::Named(ref name) if crate::core_ir::tuples::fields(name).is_some())
+                }))
         {
             *expr = value.clone();
         }
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some(method) = crate::core_ir::receiver_name(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
         {
             let target = if let Typ::Named(owner) = &receiver {
                 [format!("{owner}::{method}"), format!("{owner}_{method}")]
                     .into_iter()
-                    .find(|name| facts.value_receiver_index(name) == Some(0))
+                    .find(|name| {
+                        // A trait method with a closer receiver adjustment can outrank
+                        // a borrowed inherent method. Leave borrowed nominal receivers
+                        // to provider resolution below.
+                        facts.value_receiver_index(name) == Some(0)
+                            && !facts.takes_mutable_self(name)
+                            && !(crate::core_ir::rust_references::receiver_identity(&receiver)
+                                .is_some()
+                                && facts
+                                    .functions
+                                    .get(name)
+                                    .and_then(|(params, _)| params.first())
+                                    .is_some_and(|(_, typ)| {
+                                        crate::core_ir::rust_references::has_reference_proof(typ)
+                                    }))
+                    })
             } else {
                 None
             };
+            let copy_str = method == "to_string"
+                && crate::core_ir::rust_references::shared_view(&receiver)
+                && crate::core_ir::string_view(&receiver);
+            let string_method = matches!(method, "len" | "is_empty" | "to_string")
+                && crate::core_ir::string_view(&receiver);
+            if method == "sort_unstable"
+                && let Typ::Vector(element) = &receiver
+            {
+                use crate::core_ir::type_proofs::ResolutionFailure;
+                *expr = if args.len() != 1 {
+                    Expr::Ident(
+                        ResolutionFailure::Invalid("sort_unstable takes no arguments".into())
+                            .symbol(),
+                    )
+                } else if !name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE) {
+                    Expr::Ident(
+                        ResolutionFailure::Invalid(
+                            "sort_unstable requires a mutable vector".into(),
+                        )
+                        .symbol(),
+                    )
+                } else if matches!(&args[0], Expr::Ident(_))
+                    && matches!(element.as_ref(), Typ::Named(ty) if crate::core_ir::rust_integer_type_name(ty).is_some())
+                {
+                    rust_arrays::sort_unstable(&args[0], element)
+                } else {
+                    Expr::Ident(ResolutionFailure::Unsupported("sort_unstable requires a local vector with a known integer element type".into()).symbol())
+                };
+                return ResolvedValue {
+                    typ: Some(Typ::Void),
+                    c_kind,
+                    values: None,
+                };
+            }
             let receiver = receiver.canonical();
-            if let Some(target) = target {
+            let sequence_method =
+                matches!(method, "iter" | "count" | "to_vec" | "len" | "is_empty")
+                    && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
+            if copy_str {
+                // A direct trim already owns a fresh string. A forwarded view
+                // still needs a copy to produce owned String storage.
+                if args.len() != 1 {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "Rust str::to_string takes no arguments".into(),
+                        )
+                        .symbol(),
+                    );
+                } else if let Expr::Unary { op, expr: inner } = &mut args[0]
+                    && op == crate::core_ir::rust_references::SHARED_VALUE
+                    && matches!(inner.as_ref(), Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))
+                {
+                    *expr = std::mem::replace(inner.as_mut(), Expr::UnitLit);
+                } else {
+                    **callee = Expr::Ident(crate::core_ir::rust_arrays::SLICE_FROM.into());
+                    args.push(Expr::IntLit(0));
+                }
+            } else if method == "to_string"
+                && let [Expr::Call { callee: slice, .. }] = args.as_slice()
+                && matches!(slice.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
+            {
+                // Both backends already copy a checked substring into fresh String storage.
+                if receiver == Typ::String {
+                    *expr = args.remove(0);
+                } else {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "Rust range to_string requires a string receiver".into(),
+                        )
+                        .symbol(),
+                    );
+                }
+            } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
+            } else if direct_iter_count
+                && let [Expr::Unary { op, expr: source }] = args.as_mut_slice()
+                && op == crate::core_ir::rust_references::ITER_SHARED
+            {
+                use_sequence_descriptor(source);
+                *expr = Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("array-len".into())),
+                        args: vec![std::mem::replace(source.as_mut(), Expr::UnitLit)],
+                    }),
+                };
+            } else if method == "to_vec"
+                && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+            {
+                use crate::core_ir::type_proofs::ResolutionFailure;
+                // Only the source proof above can select a slice copy. A free
+                // function named to_vec is never a slice method provider.
+                **callee = Expr::Ident(if args.len() != 1 {
+                    ResolutionFailure::Invalid("slice to_vec takes no arguments".into()).symbol()
+                } else {
+                    ResolutionFailure::Unsupported(
+                        "slice to_vec requires proven scalar or String elements".into(),
+                    )
+                    .symbol()
+                });
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+                && !sequence_method
+                && !string_method
+                && !matches!(
+                    method,
+                    "starts_with"
+                        | "ends_with"
+                        | "contains"
+                        | "get"
+                        | "first"
+                        | "join"
+                        | "trim"
+                        | "replace"
+                        | "strip_prefix"
+                        | "strip_suffix"
+                        | "split_once"
+                        | "rsplit_once"
+                )
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
                         && params.iter().zip(args.iter()).all(|((_, expected), arg)| {
@@ -2241,35 +3886,32 @@ impl TypeChecker {
             } else if method == "capacity" && args.len() == 1 && matches!(receiver, Typ::Vector(_))
             {
                 **callee = Expr::Ident("vector-capacity".into());
-            } else if method == "len"
+            } else if matches!(method, "len" | "is_empty")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
-                **callee = Expr::Ident(
-                    if receiver == Typ::String {
-                        "str-len"
+                let empty = method == "is_empty";
+                if args.len() != 1 {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                            "{method} takes no arguments"
+                        ))
+                        .symbol(),
+                    );
+                } else {
+                    **callee = Expr::Ident(if receiver == Typ::String {
+                        "str-len".into()
                     } else {
-                        "array-len"
+                        use_sequence_descriptor(&mut args[0]);
+                        "array-len".into()
+                    });
+                    if empty {
+                        *expr = Expr::Binary {
+                            op: "==".into(),
+                            lhs: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                            rhs: Box::new(Expr::IntLit(0)),
+                        };
                     }
-                    .into(),
-                );
-            } else if method == "is_empty"
-                && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
-            {
-                *expr = Expr::Binary {
-                    op: "==".into(),
-                    lhs: Box::new(Expr::Call {
-                        callee: Box::new(Expr::Ident(
-                            if receiver == Typ::String {
-                                "str-len"
-                            } else {
-                                "array-len"
-                            }
-                            .into(),
-                        )),
-                        args: vec![args[0].clone()],
-                    }),
-                    rhs: Box::new(Expr::IntLit(0)),
-                };
+                }
             } else if matches!(method, "iter" | "iter_mut")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_))
             {
@@ -2305,7 +3947,7 @@ impl TypeChecker {
                 };
             } else if matches!(
                 method,
-                "iter" | "into_iter" | "cloned" | "copied" | "collect" | "to_vec" | "to_string"
+                "iter" | "into_iter" | "cloned" | "copied" | "collect" | "to_string"
             ) && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
                 // shortcut: owned iterator adapters keep their receiver until iterator values are modeled.
@@ -2340,31 +3982,98 @@ impl TypeChecker {
                 });
             }
         }
-        // A method that no rule above claimed resolves through the
-        // implementations in the module: the functions whose `self` parameter
-        // has the receiver's type. Exactly one of them may provide it.
+        // `Trait::method(receiver)` must name an implementation for the exact
+        // argument. A default body with an unbound Self is not an implementation.
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some((_, method)) = name.rsplit_once("::")
+            && let Some((params, _)) = facts.functions.get(name)
+            && matches!(params.first(), Some((param, Typ::Named(ty))) if param == "self" && ty == "Self")
+            && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
+            && let Some(identity) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) =
+                crate::core_ir::rust_references::receiver_nominal_identity(&identity)
+            && facts.structs.contains_key(owner)
+        {
+            let suffix = format!("::{name}");
+            let mut providers = facts
+                .implementations_of(owner, method)
+                .iter()
+                .filter(|target| {
+                    target.ends_with(&suffix)
+                        && crate::core_ir::rust_references::same_source_type(
+                            &facts.functions[*target].0[0].1,
+                            &receiver,
+                        )
+                });
+            *name = match (providers.next(), providers.next()) {
+                (Some(target), None) => target.clone(),
+                _ => crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                    "trait call `{name}` needs an exact implementation for `{identity}`"
+                ))
+                .symbol(),
+            };
+        }
+        // A dot call searches each receiver adjustment in turn. At the same
+        // adjustment an inherent method precedes trait implementations.
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_mut()
-            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some(method) = crate::core_ir::receiver_name(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
             && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
             && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
             && facts.structs.contains_key(owner)
         {
-            let providers = facts.implementations_of(owner, method);
-            let failure = match providers {
-                [] => Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    format!(
-                        "no implementation in this module provides method `{method}` for type `{owner}`"
-                    ),
-                )),
-                [only] => {
-                    **callee = Expr::Ident(only.clone());
+            let failure = match facts.rank_method_providers(&receiver, owner, method) {
+                RankedProviders::None
+                    if method != "as_ref"
+                        && let Some(target) =
+                            facts.boxed_shared_method(owner, method, args.len()) =>
+                {
+                    let receiver = std::mem::replace(&mut args[0], Expr::UnitLit);
+                    args[0] = borrow_box(receiver);
+                    **callee = Expr::Ident(target.into());
                     None
                 }
-                _ => {
-                    let names = providers.join("`, `");
+                RankedProviders::None => Some(
+                    crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                        "no implementation in this module provides method `{method}` for type `{owner}`"
+                    )),
+                ),
+                RankedProviders::Unique { target, adjustment }
+                    if facts.takes_mutable_self(target)
+                        && !self.mutable_receiver_place(
+                            &args[0],
+                            facts,
+                            env,
+                            name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE),
+                            adjustment,
+                        ) =>
+                {
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        format!("method `{method}` requires a mutable receiver of type `{owner}`"),
+                    ))
+                }
+                RankedProviders::Unique { target, adjustment } => {
+                    // The direct call must retain the autoref of the binding
+                    // (`&mut &Row`), not request mutable access to the record.
+                    if adjustment == 2 && facts.is_shared_record(&receiver) {
+                        args[0] = Expr::Unary {
+                            op: crate::core_ir::rust_references::MUTABLE_VALUE.into(),
+                            expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                        };
+                    } else if crate::core_ir::rust_references::has_reference_proof(&receiver)
+                        && matches!(facts.functions[target].0.first(), Some((_, Typ::Named(typ))) if typ == owner)
+                        && matches!(facts.structs.get(owner).map(Vec::as_slice), Some([(field, Typ::Int)]) if field == "__discriminant")
+                    {
+                        facts.copy_enum(owner, &mut args[0]);
+                    }
+                    **callee = Expr::Ident(target.into());
+                    None
+                }
+                RankedProviders::Ambiguous(targets) => {
+                    let names = targets.join("`, `");
                     Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                         format!(
                             "several implementations provide method `{method}` for type `{owner}`: `{names}`"
@@ -2377,22 +4086,15 @@ impl TypeChecker {
             }
         }
         if let Expr::Call { callee, args } = expr {
-            let captures = match callee.as_ref() {
-                Expr::Ident(local) if !crate::core_ir::is_compiler_callee(local) => {
-                    match env.get(local) {
-                        Some(Typ::Named(name)) => Some(name.as_str()),
-                        _ => None,
-                    }
-                }
-                Expr::StructInit { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            if let Some(function) = captures.and_then(|captures| facts.closure_target(captures)) {
+            let captures = closure_inference::captures(callee, env);
+            if let Some(function) = captures
+                .and_then(|captures| facts.closure_target(captures, resolved_arguments.as_deref()))
+            {
                 args.insert(0, callee.as_ref().clone());
                 **callee = Expr::Ident(function.to_string());
             } else if policy == ResolvePolicy::ClosureValidate
                 && captures.is_some_and(|captures| {
-                    facts.closures.contains_key(captures)
+                    facts.closures.targets.contains_key(captures)
                         && facts
                             .structs
                             .get(captures)
@@ -2708,14 +4410,14 @@ impl TypeChecker {
     ) {
         #[cfg(test)]
         TYPED_BODY_VISITS.with(|visits| visits.set(visits.get() + 1));
-        if !policy.arrays()
-            && !policy.floats()
-            && policy != ResolvePolicy::RustGenericArguments
-            && !policy.callables()
+        if !policy.destinations()
+            || matches!(return_type, Some(Typ::Named(name))
+                if matches!(rust_options::payload(name), Some(Typ::Vector(_))))
         {
             vector_inference::infer(self, body, facts, env, return_type);
         }
-        for stmt in body {
+        let mut statements = body.iter_mut().peekable();
+        while let Some(stmt) = statements.next() {
             match stmt {
                 Stmt::Declare(name, typ) => {
                     if policy.floats() {
@@ -2728,15 +4430,96 @@ impl TypeChecker {
                 }
                 Stmt::Let(name, typ, expr) => {
                     if policy == ResolvePolicy::RustGenericArguments || policy.callables() {
+                        // A `?` binding takes the success payload, not the
+                        // Result returned before the following error check.
+                        let propagate = matches!(statements.peek(), Some(Stmt::Propagate));
                         let inferred = self.resolve_typed_value(
                             expr,
-                            typ.as_ref(),
+                            typ.as_ref().filter(|t| !propagate || **t != Typ::String),
                             facts,
                             env,
                             policy,
                             return_type,
                         );
-                        if let Some(selected) = typ.clone().or(inferred) {
+                        // A typed Err temporary must own its text before reference
+                        // erasure. Follow the binding even after local renaming.
+                        if policy == ResolvePolicy::RustGenericArguments
+                            && matches!(typ, Some(Typ::String))
+                            && matches!(statements.peek(), Some(Stmt::Throw(Expr::Ident(id))) if id == name)
+                            && inferred != Some(Typ::String)
+                            && !matches!(expr, Expr::Ident(id) if crate::core_ir::type_proofs::decode(id).is_some())
+                            && !crate::core_ir::expr_diverges(expr)
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "Result error requires an owned String".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
+                        if policy == ResolvePolicy::RustGenericArguments
+                            && let Expr::Unary { op, expr: source } = expr
+                            && op == "*"
+                            && let Some(Typ::Named(ty)) = self.expr_type(source, facts, env)
+                            && crate::core_ir::rust_references::decode(&ty)
+                                .is_some_and(|r| r.referent == Typ::String)
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "cannot move a String out of a reference".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
+                        if typ.is_none()
+                            && propagate
+                            && matches!(&inferred, Some(Typ::Named(name)) if name == crate::core_ir::rust_references::STRING_RESULT)
+                        {
+                            *typ = Some(Typ::String);
+                        }
+                        // A local annotation cannot borrow an owned record.
+                        // Dot-call receivers, in contrast, can borrow implicitly.
+                        if typ
+                            .as_ref()
+                            .is_some_and(crate::core_ir::rust_references::has_reference_proof)
+                            && inferred
+                                .as_ref()
+                                .is_some_and(|actual| facts.is_record(actual))
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "an owned record does not supply a reference".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
+                        // A local annotation cannot repair contradictory source
+                        // elements. Keep that proof until the aggregate consumes it.
+                        let selected = if matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
+                            && matches!(inferred, Some(Typ::Vector(_)))
+                        {
+                            if let Some(actual) = &inferred
+                                && resolved_closure_type(actual)
+                                && crate::core_ir::type_proofs::failure_in_type(actual).is_none()
+                            {
+                                *typ = Some(actual.clone());
+                            }
+                            inferred
+                        } else if let (Some(expected), Some(actual)) = (typ.as_ref(), &inferred)
+                            && let Some(failure) =
+                                rust_options::vector_payload_failure(expected, actual)
+                        {
+                            if policy == ResolvePolicy::RustGenericArguments
+                                && let Ok(Some(joined)) = join_aggregate_kinds(expected, actual)
+                            {
+                                Some(joined)
+                            } else {
+                                Some(Typ::Vector(Box::new(failure.typ())))
+                            }
+                        } else {
+                            typ.clone().or(inferred)
+                        };
+                        if let Some(selected) = selected {
                             if policy.callables() && rust_callables::signature(&selected).is_some()
                             {
                                 *typ = Some(selected.clone());
@@ -2797,7 +4580,9 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
-                        if let Some(inferred) = inferred {
+                        // An allocation may not infer its own element type yet.
+                        // Its annotated owner still supplies the field schema.
+                        if let Some(inferred) = inferred.or(expected) {
                             facts.array_constraints.borrow_mut().bind(name, &inferred);
                             let explicit_other_type = typ.as_ref().filter(|typ| {
                                 !matches!(typ, Typ::Named(name) if crate::core_ir::rust_arrays::decode(name).is_some())
@@ -2922,6 +4707,20 @@ impl TypeChecker {
                         self.resolve_c_value(expr, typ, facts, env);
                     }
                 }
+                Stmt::Expr(expr @ Expr::Call { .. })
+                    if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. }) =>
+                {
+                    self.resolve_typed_expr_context(
+                        expr,
+                        facts,
+                        env,
+                        policy,
+                        ValueScope {
+                            return_type,
+                            context: ValueContext::DiscardedCall,
+                        },
+                    );
+                }
                 Stmt::Expr(expr) | Stmt::Throw(expr) => {
                     if policy.floats() {
                         self.resolve_typed_value(expr, None, facts, env, policy, return_type);
@@ -2989,6 +4788,7 @@ impl TypeChecker {
                         self.resolve_policy_vector_allocation(policy, value, &expected, facts);
                     }
                     self.resolve_typed_expr(base, facts, env, policy, return_type);
+                    self.check_record_write(base, facts, env);
                     if policy.destinations() {
                         let expected = self.expr_type(
                             &Expr::Field {
@@ -2998,7 +4798,7 @@ impl TypeChecker {
                             facts,
                             env,
                         );
-                        self.resolve_typed_value(
+                        let actual = self.resolve_typed_value(
                             value,
                             expected.as_ref(),
                             facts,
@@ -3006,6 +4806,20 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        // Integer references use the same runtime word as their
+                        // referents, but assignment never dereferences implicitly.
+                        if matches!(expected, Some(Typ::Named(ref owner)) if crate::core_ir::rust_integer_type_name(owner).is_some())
+                            && actual
+                                .as_ref()
+                                .is_some_and(crate::core_ir::rust_references::has_reference_proof)
+                        {
+                            *value = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "cannot store an integer reference as its value".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                     } else {
                         self.resolve_typed_expr(value, facts, env, policy, return_type);
                     }
@@ -3057,22 +4871,48 @@ impl TypeChecker {
                     }
                     let mut inner = env.clone();
                     if let crate::core_ir::LoopKind::For { binding } = kind {
+                        use crate::core_ir::rust_references::{self, ITER_MUTABLE, ITER_SHARED};
                         if let Some(iterator) = cond.as_mut()
                             && let Some(source @ Typ::Named(_)) =
                                 self.expr_type(iterator, facts, env)
                             && let Typ::Named(name) = &source
-                            && let Some(reference) = crate::core_ir::rust_references::decode(name)
+                            && let Some(reference) = rust_references::decode(name)
                         {
                             let op = if reference.mutable {
-                                crate::core_ir::rust_references::ITER_MUTABLE
+                                ITER_MUTABLE
                             } else {
-                                crate::core_ir::rust_references::ITER_SHARED
+                                ITER_SHARED
                             };
-                            if crate::core_ir::rust_references::iteration_type(op, source).is_some()
-                            {
+                            if rust_references::iteration_type(op, source).is_some() {
                                 *iterator = Expr::Unary {
                                     op: op.into(),
                                     expr: Box::new(std::mem::replace(iterator, Expr::UnitLit)),
+                                };
+                            } else if rust_references::iteration_type(
+                                ITER_SHARED,
+                                reference.referent,
+                            )
+                            .is_some()
+                            {
+                                // `&*rows` reuses the borrowed descriptor. `&rows` adds
+                                // a reference instead and is not an IntoIterator.
+                                *iterator = if let Expr::Unary { op: borrow, expr } =
+                                    std::mem::replace(iterator, Expr::UnitLit)
+                                    && rust_references::value_kind(&borrow).is_some()
+                                    && let Expr::Unary { op: deref, expr } = sequence_place(*expr)
+                                    && deref == "*"
+                                    && !matches!(expr.as_ref(), Expr::Unary { op, .. } if op == "*")
+                                    && self.expr_type(&expr, facts, env).is_some_and(|typ| {
+                                        rust_references::iteration_type(op, typ).is_some()
+                                    }) {
+                                    Expr::Unary {
+                                        op: op.into(),
+                                        expr,
+                                    }
+                                } else {
+                                    Expr::Ident(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                        "sequence iteration requires a compatible single borrow".into(),
+                                    ).symbol())
                                 };
                             }
                         }
@@ -3194,6 +5034,7 @@ impl TypeChecker {
         let mut structs: HashMap<String, Vec<(String, Typ)>> = HashMap::new();
         let mut generic_parameters = HashMap::new();
         let mut callable_signatures = HashMap::new();
+        let mut record_results = HashSet::new();
         let mut callable_alias_origins = HashMap::new();
         let mut neg_implementations = Vec::new();
         let mut implementations: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
@@ -3215,6 +5056,9 @@ impl TypeChecker {
                     ..
                 } => {
                     for statement in body {
+                        if crate::compiler::rust_front::record_result_marker(statement) {
+                            record_results.insert(name.clone());
+                        }
                         if let Stmt::Expr(Expr::Unary { op, expr }) = statement
                             && matches!(expr.as_ref(), Expr::UnitLit)
                             && crate::core_ir::rust_callables::is_alias_origin(op)
@@ -3299,13 +5143,14 @@ impl TypeChecker {
             functions,
             generic_parameters,
             callable_signatures,
+            record_results,
             rigid_callables: HashMap::new(),
             bound_trait_methods: vec![],
             callable_alias_origins,
             neg_implementations,
             implementations,
             structs,
-            closures: HashMap::new(),
+            closures: ClosureCalls::default(),
             closure_environments: Default::default(),
             unary_methods: None,
             unary_method_errors: std::cell::RefCell::new(Vec::new()),
@@ -4525,6 +6370,17 @@ impl TypeChecker {
                         .or_else(|| facts.array_constraints.borrow().get(name))
                         .unwrap_or_else(|| original.clone())
                 })
+                .or_else(|| {
+                    // Resolve the source type before the integer pass folds the
+                    // constant. BITS is always u32, even for a pointer-sized owner.
+                    let (owner, member) = name.rsplit_once("::")?;
+                    crate::core_ir::rust_integer_type_name(owner)?;
+                    match member {
+                        "MIN" | "MAX" => Some(Typ::Named(owner.into())),
+                        "BITS" => Some(Typ::Named("#rust-integer-u32".into())),
+                        _ => None,
+                    }
+                })
                 .or_else(|| rust_callables::function_value_type(name, facts))
                 .or_else(|| facts.functions.contains_key(name).then_some(Typ::Int))
                 .or_else(|| is_builtin_fn(name).then(|| builtin_return_type(name))),
@@ -4547,7 +6403,8 @@ impl TypeChecker {
                         .map(|(_, t)| t.clone());
                 }
                 if let Some(Typ::Named(shape)) = self.expr_type(base, facts, env) {
-                    return crate::core_ir::tuples::fields(&shape)?
+                    return crate::core_ir::tuples::fields(&shape)
+                        .or_else(|| rust_options::fields(&shape))?
                         .into_iter()
                         .find(|(field, _)| field == name)
                         .map(|(_, typ)| typ);
@@ -4562,22 +6419,7 @@ impl TypeChecker {
                 Some(Typ::Array(Box::new(item_typ.unwrap_or(Typ::Void))))
             }
             Expr::Index { base, .. } => {
-                let mut base = self.expr_type(base, facts, env)?;
-                // Auto-deref the sequence receiver without erasing source facts
-                // from its elements (for example, the &str in &[&str]).
-                while let Typ::Named(name) = &base {
-                    let Some(reference) = crate::core_ir::rust_references::decode(name) else {
-                        break;
-                    };
-                    base = reference.referent;
-                }
-                match base {
-                    Typ::Array(item) | Typ::Vector(item) => Some(*item),
-                    Typ::Named(name) => {
-                        crate::core_ir::rust_arrays::decode(&name).map(|array| array.element)
-                    }
-                    _ => None,
-                }
+                crate::core_ir::rust_arrays::indexed_element(self.expr_type(base, facts, env)?)
             }
             Expr::Unary { op, expr } if crate::core_ir::rust_arrays::value_length(op).is_some() => {
                 let length = crate::core_ir::rust_arrays::value_length(op)?;
@@ -4585,10 +6427,19 @@ impl TypeChecker {
                     Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::ARRAY_REPEAT) => {
                         rust_arrays::source_element_type(self, args.first()?, facts, env)?
                     }
-                    Expr::ArrayLit(items) => items
-                        .first()
-                        .and_then(|item| rust_arrays::source_element_type(self, item, facts, env))
-                        .unwrap_or(Typ::Void),
+                    Expr::ArrayLit(items) => {
+                        // Borrowed literals bypass the array value-transfer check.
+                        // A later suffix still fixes the width of the whole slice.
+                        let mut elements = items.iter().filter_map(|item| {
+                            rust_arrays::source_element_type(self, item, facts, env)
+                        });
+                        let first = elements.next().unwrap_or(Typ::Void);
+                        elements
+                            .try_fold(first, |left, right| {
+                                rust_arrays::merge_element(&left, &right, length)
+                            })
+                            .unwrap_or_else(|proof| proof.typ())
+                    }
                     _ => {
                         let Typ::Array(element) = self.expr_type(expr, facts, env)? else {
                             return None;
@@ -4597,6 +6448,14 @@ impl TypeChecker {
                     }
                 };
                 Some(crate::core_ir::rust_arrays::typ(element, length))
+            }
+            Expr::Unary { op, expr }
+                if op == crate::core_ir::rust_references::SHARED_VALUE
+                    && (matches!(expr.as_ref(), Expr::StringLit(_))
+                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
+                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
+            {
+                Some(crate::core_ir::rust_references::shared_str())
             }
             Expr::Unary { op, expr, .. }
                 if crate::core_ir::rust_references::value_kind(op).is_some() =>
@@ -4611,8 +6470,17 @@ impl TypeChecker {
                     self.expr_type(expr, facts, env)?,
                 )
             }
-            Expr::Unary { op, expr } if op == crate::core_ir::rust_references::VIEW_READ => {
-                crate::core_ir::rust_references::view_read_type(&self.expr_type(expr, facts, env)?)
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    crate::core_ir::rust_references::VIEW_READ | rust_integers::COPY_SHARED_ITEM
+                ) =>
+            {
+                let source = self.expr_type(expr, facts, env)?;
+                crate::core_ir::rust_references::view_read_type(&source).or_else(|| {
+                    (op == crate::core_ir::rust_references::VIEW_READ)
+                        .then(|| crate::core_ir::rust_references::aggregate_referent(&source))?
+                })
             }
             Expr::Unary { op, expr }
                 if matches!(
@@ -4651,6 +6519,12 @@ impl TypeChecker {
                 crate::core_ir::rust_floats::inferred_type(op)
             }
             Expr::Unary { op, expr, .. } => match op.as_str() {
+                crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
+                // Preserve the complement diagnostic instead of mistaking
+                // an invalid operand for the source of a borrowed string.
+                "complement" => self
+                    .expr_type(expr, facts, env)
+                    .filter(|typ| matches!(typ.canonical(), Typ::Int | Typ::Bool)),
                 "rust-integer-literal-magnitude" => Some(Typ::Int),
                 op if op
                     .strip_prefix("rust-integer-literal-")
@@ -4783,6 +6657,22 @@ impl TypeChecker {
                     return Some(typ);
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
+                    if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+                        return Some(Typ::String);
+                    }
+                    if crate::core_ir::rust_arrays::slice_arity(name).is_some() {
+                        return crate::core_ir::rust_arrays::slice_type(
+                            name,
+                            self.expr_type(args.first()?, facts, env)?,
+                        );
+                    }
+                    if (name == crate::compiler::rust_front::STRING_FROM
+                        || crate::core_ir::receiver_name(name) == Some("to_string"))
+                        && let [receiver] = args.as_slice()
+                        && crate::core_ir::string_view(&self.expr_type(receiver, facts, env)?)
+                    {
+                        return Some(Typ::String);
+                    }
                     if name == "c-numeric-cast"
                         && !facts.functions.contains_key(name)
                         && let [_, Expr::StringLit(target)] = args.as_slice()
@@ -4816,7 +6706,15 @@ impl TypeChecker {
                     if name == crate::core_ir::BORROW
                         && let [value] = args.as_slice()
                     {
-                        return self.expr_type(value, facts, env);
+                        let typ = self.expr_type(value, facts, env)?;
+                        // A string range borrows str even when its base is an owned String.
+                        if typ == Typ::String
+                            && let Expr::Call { callee, .. } = value
+                            && matches!(callee.as_ref(), Expr::Ident(slice) if crate::core_ir::rust_arrays::slice_arity(slice).is_some())
+                        {
+                            return Some(Typ::Named(crate::core_ir::source_types::STR.into()));
+                        }
+                        return Some(typ);
                     }
                     if let [value] = args.as_slice() {
                         if crate::core_ir::rust_boxes::is_constructor(name) {
@@ -4921,6 +6819,29 @@ impl TypeChecker {
             | MatchPattern::WildPat
             | MatchPattern::RestPat => {}
         }
+    }
+}
+
+// The place marker can disappear once the borrowed value has a known type.
+fn sequence_place(value: Expr) -> Expr {
+    match value {
+        Expr::Call { callee, mut args }
+            if args.len() == 1
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
+        {
+            args.remove(0)
+        }
+        place => place,
+    }
+}
+
+// array-len borrows the descriptor itself. Remove only immediate shared
+// borrows, keeping the slice bounds or stored view that supplies its length.
+fn use_sequence_descriptor(source: &mut Expr) {
+    while let Expr::Unary { op, expr } = source
+        && op == crate::core_ir::rust_references::SHARED_VALUE
+    {
+        *source = sequence_place(std::mem::replace(expr.as_mut(), Expr::UnitLit));
     }
 }
 
@@ -5328,10 +7249,15 @@ pub fn normalize_module_with_semantics(
         rust_generics::normalize(&mut normalized);
         TypeChecker::new().resolve_rust_callables(&mut normalized, false, semantics);
         rust_arrays::normalize(&TypeChecker::new(), &mut normalized);
-        // Stage stores after array value copies, before float source facts are erased.
+        crate::core_bindings::normalize_decls(&mut normalized.decls);
+        crate::lower_core::lower_closures(&mut normalized);
+        // Only source bindings move. Spilled places and desugared iterators
+        // alias their owner, even when a later pass normalizes them again.
+        if rust_integers::has_metadata(&normalized) {
+            crate::core_ir_verifier::retain_rust_move_proofs(&mut normalized);
+        }
         crate::lower_core::lower_value_spills(&mut normalized.decls);
         TypeChecker::new().resolve_complements(&mut normalized);
-        crate::lower_core::lower_closures(&mut normalized);
         TypeChecker::new().resolve_rust_floats(&mut normalized, ResolvePolicy::RustFloatLower);
         erase_rust_float_metadata(&mut normalized);
         rust_integers::normalize(&TypeChecker::new(), &mut normalized, semantics);
@@ -5367,6 +7293,9 @@ fn erase_rust_callable_metadata(module: &mut UnifiedModule) {
     for decl in &mut module.decls {
         if let Decl::Function { body, .. } = decl {
             body.retain(|statement| {
+                if crate::compiler::rust_front::record_result_marker(statement) {
+                    return false;
+                }
                 let Stmt::Expr(Expr::Unary { op, expr }) = statement else {
                     return true;
                 };
@@ -5671,13 +7600,14 @@ fn normalize_function_ret(parser_id: ParserId, ret: &Typ, body: &[Stmt]) -> Typ 
             Some(())
         };
         return checker
-            .infer_return_with(
+            .return_types_with(
                 body,
                 &checker.collect_decl_facts(&[]),
                 &HashMap::new(),
                 &resolve,
                 &update,
             )
+            .and_then(|returns| TypeChecker::join_return_types(&returns))
             .unwrap_or(normalized);
     }
     if matches!(
@@ -9261,6 +11191,301 @@ mod generic_policy_purity_tests {
             assert_eq!(
                 constants, 0,
                 "compile-time value must be evaluated before execution"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod receiver_ranking_tests {
+    use super::*;
+    use crate::core_ir::rust_references::{self, ReferenceType};
+
+    fn normalize_rust(source: &str) -> UnifiedModule {
+        let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        normalize_module(crate::parser_registry::ParserId::Rust, &parsed)
+    }
+
+    fn returned_callee(module: &UnifiedModule, name: &str) -> String {
+        let Decl::Function { body, .. } = module
+            .decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name: found, .. } if found == name))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let Some(Stmt::Return(Some(Expr::Call { callee, .. }))) = body.last() else {
+            panic!("expected trailing call return in `{name}`: {body:?}");
+        };
+        let Expr::Ident(target) = callee.as_ref() else {
+            panic!("expected identifier callee in `{name}`: {callee:?}");
+        };
+        target.clone()
+    }
+
+    fn reference(mutable: bool, referent: Typ) -> Typ {
+        let runtime = rust_references::erase_type(referent.clone());
+        rust_references::typ(ReferenceType {
+            mutable,
+            referent,
+            runtime,
+        })
+    }
+
+    fn method_decl(name: &str, receiver: Typ) -> Decl {
+        Decl::Function {
+            name: name.into(),
+            params: vec![("self".into(), receiver)],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(42)))],
+            type_params: vec![],
+        }
+    }
+
+    fn resolve_core_dot_call(
+        providers: Vec<(&str, Typ)>,
+        receiver: Typ,
+        mutable_place: bool,
+    ) -> String {
+        let mut decls = vec![Decl::Struct {
+            name: "C".into(),
+            fields: vec![("v".into(), Typ::Int)],
+            type_params: vec![],
+        }];
+        for (name, param) in providers {
+            decls.push(method_decl(name, param));
+        }
+        let mut callee = format!("{}bump", crate::core_ir::METHOD_PREFIX);
+        if mutable_place {
+            callee.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
+        }
+        decls.push(Decl::Function {
+            name: "caller".into(),
+            params: vec![("r".into(), receiver)],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident(callee)),
+                args: vec![Expr::Ident("r".into())],
+            }))],
+            type_params: vec![],
+        });
+        let mut module = UnifiedModule::new(decls);
+        TypeChecker::new().resolve_complements(&mut module);
+        returned_callee(&module, "caller")
+    }
+
+    #[test]
+    fn owned_and_borrowed_dispatch_follows_rust_receiver_order() {
+        for (source, expected) in [
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&mut self)->i64{0}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{1}}impl T for C{fn bump(self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(self)->i64;}struct C{v:i64}impl C{fn bump(self)->i64{42}}impl T for C{fn bump(self)->i64{1}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{42}}impl T for C{fn bump(&self)->i64{1}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{1}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};let r=&c;r.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{1}}impl T for C{fn bump(&mut self)->i64{42}}fn main()->i64{let mut c=C{v:41};let r=&mut c;r.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{42}}impl T for C{fn bump(&mut self)->i64{1}}fn main()->i64{let mut c=C{v:41};let r=&mut c;r.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn take(&self,x:f32)->i64;}struct C{v:i64}impl C{fn take(&mut self,x:f64)->i64{1}}impl T for C{fn take(&self,x:f32)->i64{if x==1.0f32{42}else{7}}}fn main()->i64{let c=C{v:41};c.take(1.0)}",
+                "C::T::take",
+            ),
+        ] {
+            let module = normalize_rust(source);
+            assert!(
+                TypeChecker::new()
+                    .typed_proof_nodes(&module.decls)
+                    .is_empty(),
+                "{source}: {module:#?}"
+            );
+            assert_eq!(returned_callee(&module, "main"), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn owned_dispatch_preserves_true_ambiguity_mutability_and_inapplicable_rejections() {
+        for (source, expected_invalid, needle) in [
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&mut self)->i64{0}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "requires a mutable receiver",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(&self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for C{fn bump(&self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{42}}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for C{fn bump(&self)->i64{2}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&mut self)->i64;}trait T2{fn bump(&mut self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&mut self)->i64{1}}impl T2 for C{fn bump(&mut self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for &C{fn bump(self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl T for &C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                false,
+                "no implementation in this module provides method `bump`",
+            ),
+        ] {
+            let module = normalize_rust(source);
+            let proofs = TypeChecker::new().typed_proof_nodes(&module.decls);
+            let proof = proofs
+                .get("main")
+                .unwrap_or_else(|| panic!("expected proof failure for `{source}`: {module:#?}"));
+            assert_eq!(proof.is_invalid(), expected_invalid, "{source}: {proof:?}");
+            assert!(
+                proof.message().contains(needle),
+                "{source}: got `{}` expected `{needle}`",
+                proof.message()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_reference_ranking_and_mutable_receiver_depth() {
+        let owned = Typ::Named("C".into());
+        let shared = reference(false, owned.clone());
+        let mutable = reference(true, owned.clone());
+        let ref_shared = reference(false, shared.clone());
+        let mut_shared = reference(true, shared.clone());
+        let ref_mut = reference(false, mutable.clone());
+        let mut_mut = reference(true, mutable.clone());
+
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("C::bump", shared.clone()), ("&C::T::bump", shared.clone())],
+                shared.clone(),
+                false,
+            ),
+            "C::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", mutable.clone()),
+                    ("&C::T::bump", ref_shared.clone()),
+                ],
+                shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", shared.clone()),
+                    ("&mutC::T::bump", ref_mut.clone()),
+                ],
+                mutable.clone(),
+                false,
+            ),
+            "&mutC::T::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", shared.clone()),
+                    ("&C::T::bump", ref_shared.clone()),
+                ],
+                ref_shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+
+        // `&mut (&C)` borrows `r` itself without dereferencing the inner `&C`.
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("&C::T::bump", mut_shared.clone())],
+                shared.clone(),
+                true,
+            ),
+            "&C::T::bump"
+        );
+        let immut_shared_ref = resolve_core_dot_call(
+            vec![("&C::T::bump", mut_shared.clone())],
+            shared.clone(),
+            false,
+        );
+        assert!(
+            crate::core_ir::type_proofs::decode(&immut_shared_ref)
+                .is_some_and(|proof| proof.is_invalid()
+                    && proof.message().contains("requires a mutable receiver")),
+            "{immut_shared_ref}"
+        );
+
+        // `&mut (&mut C)` borrows `r` itself and requires `let mut r`.
+        let immut_mut_ref = resolve_core_dot_call(
+            vec![("&mutC::T::bump", mut_mut.clone())],
+            mutable.clone(),
+            false,
+        );
+        assert!(
+            crate::core_ir::type_proofs::decode(&immut_mut_ref)
+                .is_some_and(|proof| proof.is_invalid()
+                    && proof.message().contains("requires a mutable receiver")),
+            "{immut_mut_ref}"
+        );
+        assert_eq!(
+            resolve_core_dot_call(vec![("&mutC::T::bump", mut_mut)], mutable.clone(), true,),
+            "&mutC::T::bump"
+        );
+
+        // Dereferencing through a shared `&` still forbids `&mut C`, while an
+        // exact `&mut &C` receiver stops at the outer `&mut`.
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("&C::T::bump", mut_shared.clone())],
+                mut_shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+        for (receiver, mutable_place) in [(shared, true), (ref_mut, false), (mut_shared, false)] {
+            let rejected =
+                resolve_core_dot_call(vec![("C::bump", mutable.clone())], receiver, mutable_place);
+            assert!(
+                crate::core_ir::type_proofs::decode(&rejected)
+                    .is_some_and(|proof| proof.is_invalid()
+                        && proof.message().contains("requires a mutable receiver")),
+                "{rejected}"
             );
         }
     }

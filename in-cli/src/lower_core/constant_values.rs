@@ -5,6 +5,12 @@ use crate::core_ir::{Decl, Expr, Stmt};
 use crate::integer_semantics::IntegerSemantics;
 use std::collections::{HashMap, HashSet};
 
+enum Definition<'a> {
+    Constant(&'a Expr),
+    Function,
+    Unavailable,
+}
+
 pub(super) fn has_named_constants(decls: &[Decl]) -> bool {
     decls.iter().any(|decl| {
         matches!(
@@ -27,27 +33,43 @@ pub(crate) fn lower_named_constants_with_semantics(
     // Normalize lexical bindings before replacing global value references.
     crate::core_bindings::normalize_decls(decls);
     let mut definitions = HashMap::new();
+    let mut names = Vec::new();
     for decl in decls.iter() {
-        if let Decl::Global {
-            name,
-            init,
-            constant_value: true,
-            ..
-        } = decl
-        {
-            if definitions.contains_key(name) {
-                definitions.insert(name.clone(), None);
-            } else {
-                definitions.insert(name.clone(), init.as_deref().cloned());
+        let (name, definition) = match decl {
+            Decl::Global {
+                name,
+                init,
+                constant_value: true,
+                ..
+            } => {
+                names.push(name.as_str());
+                (
+                    name,
+                    init.as_deref()
+                        .map_or(Definition::Unavailable, Definition::Constant),
+                )
             }
-        }
+            Decl::Function {
+                name,
+                body,
+                type_params,
+                ..
+            } if !body.is_empty() && type_params.is_empty() => (name, Definition::Function),
+            Decl::Function { name, .. } | Decl::Global { name, .. } => {
+                (name, Definition::Unavailable)
+            }
+            _ => continue,
+        };
+        definitions
+            .entry(name.as_str())
+            .and_modify(|existing| *existing = Definition::Unavailable)
+            .or_insert(definition);
     }
     let mut values = HashMap::new();
-    let mut names: Vec<_> = definitions.keys().cloned().collect();
     names.sort_unstable();
     for name in names {
         resolve_name(
-            &name,
+            name,
             &definitions,
             &mut HashSet::new(),
             &mut values,
@@ -69,7 +91,7 @@ pub(crate) fn lower_named_constants_with_semantics(
 
 fn resolve(
     expr: &Expr,
-    defs: &HashMap<String, Option<Expr>>,
+    defs: &HashMap<&str, Definition<'_>>,
     active: &mut HashSet<String>,
     cache: &mut HashMap<String, Option<Expr>>,
     semantics: IntegerSemantics,
@@ -167,7 +189,7 @@ fn resolve(
 
 fn resolve_name(
     name: &str,
-    defs: &HashMap<String, Option<Expr>>,
+    defs: &HashMap<&str, Definition<'_>>,
     active: &mut HashSet<String>,
     cache: &mut HashMap<String, Option<Expr>>,
     semantics: IntegerSemantics,
@@ -175,13 +197,18 @@ fn resolve_name(
     if let Some(value) = cache.get(name) {
         return value.clone();
     }
+    // Keep the checked item symbolic for relocation. Never cache a function
+    // as a substitution or evaluate its body at compile time.
+    if matches!(defs.get(name), Some(Definition::Function)) {
+        return Some(Expr::Ident(name.into()));
+    }
     if active.len() >= 64 || !active.insert(name.to_string()) {
         return None;
     }
-    let value = defs
-        .get(name)
-        .and_then(Option::as_ref)
-        .and_then(|expr| resolve(expr, defs, active, cache, semantics));
+    let value = match defs.get(name) {
+        Some(Definition::Constant(expr)) => resolve(expr, defs, active, cache, semantics),
+        _ => None,
+    };
     active.remove(name);
     cache.insert(name.to_string(), value.clone());
     value
@@ -268,14 +295,12 @@ mod private_repeat_count_tests {
 
     #[test]
     fn only_private_repeat_counts_bypass_machine_word_constant_cache() {
-        let definitions = HashMap::from([(
-            "COUNT".into(),
-            Some(Expr::Binary {
-                op: "+".into(),
-                lhs: Box::new(Expr::IntLit(0xFFFF_FFFF)),
-                rhs: Box::new(Expr::IntLit(1)),
-            }),
-        )]);
+        let count = Expr::Binary {
+            op: "+".into(),
+            lhs: Box::new(Expr::IntLit(0xFFFF_FFFF)),
+            rhs: Box::new(Expr::IntLit(1)),
+        };
+        let definitions = HashMap::from([("COUNT", Definition::Constant(&count))]);
         let mut cache = HashMap::new();
         assert_eq!(
             resolve_name(

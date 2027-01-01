@@ -229,7 +229,7 @@ fn methods(
             .collect();
         let signature = match (
             &receiver,
-            source_signatures::declaration(&signature, &declaring),
+            source_signatures::declaration(&signature, &declaring, None),
         ) {
             (Some(receiver), Ok(mut signature))
                 if !argument.reference.as_ref().is_some_and(|(_, lifetime)| {

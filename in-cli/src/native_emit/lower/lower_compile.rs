@@ -5,7 +5,7 @@ use super::{
     lower_native_module, native_link_name,
 };
 use crate::boundary_emit;
-use crate::core_ir::UnifiedModule;
+use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::macho::{self, MachOImage};
 use std::path::{Path, PathBuf};
 
@@ -82,9 +82,24 @@ pub fn compile_native_artifact_with_report(
     linkage: NativeLinkage,
     out_path: &Path,
 ) -> Result<NativeArtifactOutcome, String> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && linkage == NativeLinkage::Executable
-    {
+    compile_native_artifact_with_options(module, module_id, entry, linkage, out_path, false)
+}
+
+impl NativeLinkage {
+    pub(crate) fn host_uses_x86_64_elf(self) -> bool {
+        cfg!(all(target_os = "linux", target_arch = "x86_64")) && self == Self::Executable
+    }
+}
+
+pub(crate) fn compile_native_artifact_with_options(
+    module: &UnifiedModule,
+    module_id: &str,
+    entry: &str,
+    linkage: NativeLinkage,
+    out_path: &Path,
+    result_channel: bool,
+) -> Result<NativeArtifactOutcome, String> {
+    if linkage.host_uses_x86_64_elf() {
         let bytes = crate::native_emit::elf::lower_x86_executable(module, entry)?;
         crate::native_emit::write_executable_file(out_path, &bytes)
             .map_err(|error| format!("write native ELF `{}`: {error}", out_path.display()))?;
@@ -93,7 +108,7 @@ pub fn compile_native_artifact_with_report(
             degradations: Vec::new(),
         });
     }
-    let lowered = lower_native_module(module, entry, linkage)?;
+    let mut lowered = lower_native_module(module, entry, linkage)?;
     let degradations = lowered.degradations;
 
     if linkage == NativeLinkage::Executable && cfg!(target_os = "macos") {
@@ -111,8 +126,106 @@ pub fn compile_native_artifact_with_report(
             .map(|e| (native_link_name(&e.name), e.offset))
             .collect();
 
-        // Build assembly source from lowered code
-        let asm = build_assembly(
+        let mut channel = String::new();
+        if result_channel {
+            let ret = module.decls.iter().find_map(|decl| match decl {
+                Decl::Function {
+                    name, params, ret, ..
+                } if name == entry && params.is_empty() => Some(ret.canonical()),
+                _ => None,
+            });
+            let tag = match ret {
+                Some(Typ::Int) => 1,
+                Some(Typ::Bool) => 2,
+                Some(Typ::Void) => 3,
+                Some(Typ::Float) => 4,
+                Some(Typ::String) => 5,
+                _ => return Err("Darwin result channel requires a no-argument Int, Bool, Void, Float or String entry".into()),
+            };
+            let float_width = crate::core_ir::float32::lent_signatures()
+                .get(entry)
+                .and_then(|(_, result)| *result);
+            // The first stub instruction calls the real entry. Replace only the
+            // next instruction, before the ordinary stub can clear x0 for exit.
+            lowered.external_refs.push((4, "in$result".into()));
+            channel.push_str(".text\n.p2align 2\nin$result:\n");
+            if !lowered.error_slot_refs.is_empty() {
+                let slot = super::INRT_ERROR_SLOT_SYMBOL;
+                channel.push_str(&format!(
+                    "adrp x9, {slot}@PAGE\nldr x9, [x9, {slot}@PAGEOFF]\ncbnz x9, Luncaught\n"
+                ));
+            }
+            // x0 carries integer, pointer and unannotated Float results. C-ABI
+            // Float entries return in d0 (f64) or s0 (f32); widen f32 to the
+            // f64 carrier while keeping every NaN payload bit. A String points
+            // at a byte count followed by its bytes; null means empty.
+            channel.push_str("sub sp, sp, #16\nmov x19, #0\n");
+            match ret {
+                Some(Typ::Int | Typ::Bool) => channel.push_str("mov x19, x0\n"),
+                Some(Typ::Void) => channel.push_str("mov x0, #0\n"),
+                Some(Typ::Float) if float_width == Some(32) => channel.push_str(
+                    "fmov w0, s0\n\
+                     movz w10, #0x7f80, lsl #16\n\
+                     and w9, w0, w10\n\
+                     cmp w9, w10\n\
+                     b.ne Lf32_value\n\
+                     ubfx w10, w0, #0, #23\n\
+                     cbz w10, Lf32_value\n\
+                     ubfx x9, x0, #31, #1\n\
+                     lsl x9, x9, #63\n\
+                     orr x0, x9, x10, lsl #29\n\
+                     movz x9, #0x7ff0, lsl #48\n\
+                     orr x0, x0, x9\n\
+                     b Lf32_done\n\
+                     Lf32_value:\n\
+                     fcvt d0, s0\n\
+                     fmov x0, d0\n\
+                     Lf32_done:\n",
+                ),
+                Some(Typ::Float) if float_width == Some(64) => channel.push_str("fmov x0, d0\n"),
+                Some(Typ::String) => channel.push_str(
+                    "add x20, x0, #8\ncbz x0, Lempty\nldr x0, [x0]\nLempty:\nmov x21, x0\n",
+                ),
+                _ => {}
+            }
+            channel.push_str(&format!(
+                "\
+                mov w9, #0x4e49\nmovk w9, #0x3152, lsl #16\nstr w9, [sp]\n\
+                mov w9, #{tag}\nstrb w9, [sp, #4]\nstur x0, [sp, #5]\n\
+                mov x1, sp\nmov x2, #13\nbl Lwrite_all\n"
+            ));
+            if ret == Some(Typ::String) {
+                channel.push_str("cbz x21, Ldone\nmov x1, x20\nmov x2, x21\nbl Lwrite_all\n");
+            }
+            channel.push_str(
+                r#"
+Ldone:
+    mov x0, x19
+    b Lexit
+Luncaught:
+    mov x0, #1
+    b Lexit
+Lwrite_all:
+    mov x22, x1
+    mov x0, #3
+    mov x16, #4
+    svc #0x80
+    b.cs Lfailed
+    cbz x0, Lfailed
+    add x1, x22, x0
+    subs x2, x2, x0
+    b.ne Lwrite_all
+    ret
+Lfailed:
+    mov x0, #125
+Lexit:
+    mov x16, #1
+    svc #0x80
+    brk #0
+"#,
+            );
+        }
+        let mut asm = build_assembly(
             &lowered.code,
             &mapped_exports,
             &lowered.external_refs,
@@ -122,6 +235,7 @@ pub fn compile_native_artifact_with_report(
             &lowered.global_relocs,
             entry,
         );
+        asm.push_str(&channel);
         let asm_path = out_path.with_extension("s");
         std::fs::write(&asm_path, &asm).map_err(|e| format!("write assembly: {e}"))?;
 
@@ -255,5 +369,137 @@ mod tests {
         TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = false);
         assert!(result.is_err());
         assert!(!native_mode);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn darwin_result_channel_preserves_f32_and_f64_entry_results() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = TempDir(std::env::temp_dir().join(format!(
+            "in-darwin-f32-channel-{}-{stamp}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let frame = root.0.join("result");
+        let exe = root.0.join("program");
+        let snan_f32_bits: u32 = 0xff80_0005;
+        let snan_f64_bits: u64 = 0xfff0_0000_a000_0000;
+        assert_eq!(snan_f32_bits, 4_286_578_693);
+        assert_ne!(f64::from(0.1_f32).to_bits(), 0.1_f64.to_bits());
+        let cases = [
+            // Fast path (lower_f32): returns only in s0 without touching x0.
+            (
+                "fn main() -> f32 { return 1.5; }",
+                Some(true),
+                1.5_f64.to_bits(),
+            ),
+            (
+                "fn main() -> f32 { return 0.1; }",
+                Some(true),
+                f64::from(0.1_f32).to_bits(),
+            ),
+            (
+                "fn main() -> f32 { return -0.0; }",
+                Some(true),
+                (-0.0_f64).to_bits(),
+            ),
+            (
+                "fn main() -> f32 { return f32_from_bits(1); }",
+                Some(true),
+                f64::from(f32::from_bits(1)).to_bits(),
+            ),
+            (
+                "fn main() -> f32 { return f32_from_bits(2139095040); }",
+                Some(true),
+                f64::INFINITY.to_bits(),
+            ),
+            (
+                "fn main() -> f32 { return f32_from_bits(4286578693); }",
+                Some(true),
+                snan_f64_bits,
+            ),
+            // General path (lower_util): while loop bypasses lower_f32 and narrows via emit_function_end.
+            (
+                "fn main() -> f32 { let x: f32 = 1.0; while x < 2.0 { x = x + 0.5; } return x; }",
+                Some(false),
+                2.0_f64.to_bits(),
+            ),
+            (
+                "fn main() -> f32 { let x: f32 = 0.1; let i: Int = 0; while i < 1 { i = i + 1; } return x; }",
+                Some(false),
+                f64::from(0.1_f32).to_bits(),
+            ),
+            (
+                "fn main() -> f32 { let x: f32 = f32_from_bits(4286578693); let i: Int = 0; while i < 1 { i = i + 1; } return x; }",
+                Some(false),
+                snan_f64_bits,
+            ),
+            // Comparison with f64 (Float): must preserve full 64-bit precision.
+            (
+                "fn main() -> Float { return 0.1; }",
+                None,
+                0.1_f64.to_bits(),
+            ),
+            (
+                "fn main() -> Float { return 3.75; }",
+                None,
+                3.75_f64.to_bits(),
+            ),
+            (
+                "fn main() -> Float { return -0.0; }",
+                None,
+                (-0.0_f64).to_bits(),
+            ),
+        ];
+        for (source, expect_fast, expected_bits) in cases {
+            let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
+            let signatures = crate::core_ir::float32::lower_module(
+                &mut module,
+                crate::parser_registry::ParserId::In,
+                true,
+            )
+            .unwrap();
+            if let Some(expect_fast) = expect_fast {
+                let prepared = crate::lower_core::prepared_native_module(&module);
+                let functions =
+                    super::super::collect_functions(prepared.as_ref(), &signatures).unwrap();
+                assert_eq!(
+                    super::super::lower_f32::lower(&functions["main"], &functions).is_some(),
+                    expect_fast,
+                    "{source}"
+                );
+            }
+            let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
+            compile_native_artifact_with_options(
+                &module,
+                "test",
+                "main",
+                NativeLinkage::Executable,
+                &exe,
+                true,
+            )
+            .unwrap();
+            std::fs::remove_file(&frame).ok();
+            let output = std::process::Command::new("sh")
+                .args(["-c", "exec \"$1\" 3>\"$FRAME\"", "sh"])
+                .arg(&exe)
+                .env("FRAME", &frame)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{source}: {output:?}");
+            let mut expected = b"INR1".to_vec();
+            expected.push(4);
+            expected.extend_from_slice(&expected_bits.to_le_bytes());
+            assert_eq!(std::fs::read(&frame).unwrap(), expected, "{source}");
+        }
     }
 }

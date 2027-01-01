@@ -32,7 +32,9 @@ impl Resolved {
         match self {
             Self::Dependencies(_, dependencies) => dependencies.clone(),
             Self::Visible(value, _) => value.dependencies(),
-            Self::Type(_) | Self::Value | Self::Constant(_) => Dependencies::default(),
+            Self::Type(_) | Self::VectorElement(_) | Self::Value | Self::Constant(_) => {
+                Dependencies::default()
+            }
             _ => Dependencies::unknown(),
         }
     }
@@ -128,6 +130,7 @@ fn value_key(value: &Resolved) -> String {
             format!("{:?}:{}", dependencies, value_key(value))
         }
         Resolved::Type(typ) => format!("{typ:?}"),
+        Resolved::VectorElement(element) => format!("vector-element:{element:?}"),
         _ => structural_failure(value.clone())
             .map_or_else(|| "nominal".into(), |failure| failure.symbol()),
     }
@@ -532,7 +535,14 @@ pub(super) fn rhs_type(
                             failure,
                             structural_failure(value.clone()),
                         );
-                        if let Some(typ) = concrete(&value) {
+                        let field = concrete(&value).or_else(|| match value.visibility().0 {
+                            Resolved::VectorElement(element) => {
+                                Some(Typ::Vector(Box::new(element)))
+                            }
+                            Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
+                            _ => None,
+                        });
+                        if let Some(typ) = field {
                             bytes = bytes.saturating_add(format!("{typ:?}").len());
                             types.push(typ);
                         } else {
@@ -677,6 +687,27 @@ mod tests {
             resolved(frame, path),
             Ok(Some(Typ::Named(format!("#rust-integer-{kind}"))))
         );
+    }
+    #[test]
+    fn tuple_aliases_preserve_checked_vector_fields() {
+        let root = frame(
+            "type Key = (Vec<String>, usize, String); type Words = Vec<String>;
+             type Borrowed = (Vec<&i64>, usize); type Nested = (Vec<Vec<u8>>, usize);",
+        );
+        assert_eq!(
+            resolved(&root, "Key"),
+            Ok(Some(crate::core_ir::tuples::typ(&[
+                Typ::Vector(Box::new(Typ::String)),
+                Typ::Named("#rust-integer-usize".into()),
+                Typ::String,
+            ])))
+        );
+        for path in ["Words", "Borrowed", "Nested"] {
+            assert!(
+                matches!(resolved(&root, path), Err(Failure::Unsupported(_))),
+                "{path}"
+            );
+        }
     }
     #[test]
     fn generic_alias_declarations_keep_independent_source_errors() {

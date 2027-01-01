@@ -26,7 +26,9 @@ fn is_variable_modify(expr: &Expr) -> bool {
 
 fn is_addressable(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) => true,
+        // String literals already name static storage. Spilling the inner
+        // literal would change Rust's `&str` into a borrow of an owned String.
+        Expr::Ident(_) | Expr::StringLit(_) => true,
         Expr::Field { base, .. } | Expr::Index { base, .. } => is_addressable(base),
         Expr::Unary { op, expr }
             if crate::core_ir::rust_references::value_kind(op).is_some()
@@ -320,6 +322,12 @@ impl Lower {
 
     fn stage_receiver_place(&mut self, expr: &mut Expr, out: &mut Vec<Stmt>) {
         match expr {
+            // Trim returns a str view. Spilling its carrier inside the view
+            // would turn the result into a reference to a fresh String.
+            Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM) =>
+            {
+                self.expr(expr, out);
+            }
             Expr::Index { base, index } => {
                 self.expr(base, out);
                 **base = self.save((**base).clone(), out);
@@ -338,9 +346,19 @@ impl Lower {
             {
                 self.stage_receiver_place(expr, out);
             }
-            Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) => {
+            Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
+            {
                 if let [value] = args.as_mut_slice() {
-                    self.stage_receiver_place(value, out);
+                    // A range of a string is str, not String. Stage the borrow
+                    // as one value, not a fresh String followed by &String.
+                    if matches!(value, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(op) if crate::core_ir::rust_arrays::slice_arity(op).is_some()))
+                        && self.expr_type(value) == Some(Typ::String)
+                    {
+                        self.expr(value, out);
+                    } else {
+                        self.stage_receiver_place(value, out);
+                    }
                 }
             }
             _ => {
@@ -651,7 +669,12 @@ impl Lower {
                 } else {
                     self.expr(arg, out);
                 }
-                if receiver != Some(index) || !is_addressable(arg) {
+                // A string literal already names static storage. Saving it as a
+                // temporary would turn a borrowed pattern into an owned String,
+                // which a borrowed parameter must refuse.
+                if (receiver != Some(index) || !is_addressable(arg))
+                    && !matches!(arg, Expr::StringLit(_))
+                {
                     let literal_vector = index == 1 && matches!(arg, Expr::ArrayLit(_));
                     *arg = self.save(arg.clone(), out);
                     if literal_vector

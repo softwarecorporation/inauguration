@@ -228,7 +228,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ParserCli::Auto)]
         parser: ParserCli,
     },
-    #[command(about = "Canonicalize strict .in source")]
+    #[command(about = "Write .in source in brace form with inferred types made explicit")]
     Canonicalize {
         #[arg(long, default_value = ".")]
         path: String,
@@ -807,9 +807,9 @@ impl Commands {
                 debug,
                 result_channel,
             } => crate::compile::cmd_execute(
-                invocation_cwd,
-                &path,
+                &crate::util::resolve_invocation_path(invocation_cwd, &path),
                 &module_id,
+                ParserCli::Auto,
                 verbose,
                 debug,
                 result_channel,

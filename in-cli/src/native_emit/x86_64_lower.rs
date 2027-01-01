@@ -552,7 +552,15 @@ fn lower_module_impl(
     tolerates_unsupported: bool,
     soft_float: bool,
 ) -> Result<X86_64CompileResult, String> {
-    crate::core_ir_verifier::check_execution_contracts(module)?;
+    // Only the owned JIT can retain traps for unsupported, unused functions.
+    let check = |module: &UnifiedModule| {
+        if tolerates_unsupported {
+            crate::core_ir_verifier::check_entry_contracts(module, entry)
+        } else {
+            crate::core_ir_verifier::check_execution_contracts(module)
+        }
+    };
+    check(module)?;
     let semantics = if x86_64::is_32bit() {
         crate::integer_semantics::IntegerSemantics::Word32
     } else {
@@ -560,13 +568,13 @@ fn lower_module_impl(
     };
     let prepared = crate::lower_core::prepared_native_module_with_semantics(module, semantics);
     let module = prepared.as_ref();
-    crate::core_ir_verifier::check_execution_contracts(module)?;
+    check(module)?;
     crate::core_ir_verifier::check_nonvoid_completion(module)?;
     let mut functions = collect_functions(module)?;
     let structs = collect_structs(module);
     for decl in &module.decls {
         if let Decl::Global { typ, .. } = decl {
-            record_array_fields(&structs, typ)?;
+            flat_record_array_fields(&structs, typ)?;
         }
     }
     let globals = collect_globals(module, &structs)?;
@@ -650,8 +658,11 @@ fn lower_module_impl(
             None => break,
         };
         let func = &functions[&name];
-        // Skip extern functions (empty body) — they become undefined syms
+        // A linker can supply an extern, but a JIT entry needs its own body.
         if func.body.is_empty() {
+            if runtime == RuntimeAbi::Jit && name == entry {
+                return Err(format!("x86_64-lower: missing entry function `{entry}`"));
+            }
             continue;
         }
         if x86_64::is_32bit() {
@@ -1161,6 +1172,9 @@ fn collect_strings_from_expr(expr: &Expr, out: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_strings_from_expr(scrutinee, out);
             for arm in arms {
+                if let Some(value) = parse_string_match_pattern(&arm.pattern) {
+                    out.push(value);
+                }
                 if let Some(guard) = &arm.guard {
                     collect_strings_from_expr(guard, out);
                 }
@@ -1261,6 +1275,9 @@ fn collect_strings_from_stmt(stmt: &Stmt, out: &mut Vec<String>) {
                 if let Some(value) = parse_string_match_pattern(&arm.pattern) {
                     out.push(value);
                 }
+                if let Some(guard) = &arm.guard {
+                    collect_strings_from_expr(guard, out);
+                }
                 for s in &arm.body {
                     collect_strings_from_stmt(s, out);
                 }
@@ -1321,7 +1338,7 @@ fn lower_function(
     noalias: &[String],
 ) -> Result<Vec<PendingGlobal>, String> {
     super::lower::ensure_unit_sequence_layout(&func.ret)?;
-    record_array_fields(structs, &func.ret)?;
+    flat_record_array_fields(structs, &func.ret)?;
     for (_, typ) in &func.params {
         record_array_fields(structs, typ)?;
     }
@@ -1363,11 +1380,10 @@ fn lower_function(
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
 
+    // Expression blocks allocate their bindings later, in lexical order.
     for name in crate::core_effects::error_bindings(&func.body) {
-        if ctx.locals.contains_key(&name) {
-            let offset = ctx.alloc_slot();
-            ctx.error_types.insert(name, offset);
-        }
+        let offset = ctx.alloc_slot();
+        ctx.error_types.insert(name, offset);
     }
     ctx.error_flag_offset = ctx.frame_size;
     ctx.error_value_offset = ctx.frame_size + 8;
@@ -1703,6 +1719,19 @@ fn lower_stmt(
         }
         Stmt::Let(name, typ, expr) => {
             if let Some(&pointer) = ctx.receiver_pointers.get(name) {
+                if let Some(local_typ) = typ.as_ref().or_else(|| ctx.scalar_types.get(name))
+                    && let Some(Typ::Named(record)) =
+                        crate::core_ir::rust_references::aggregate_referent(local_typ)
+                    && matches!(
+                        local_typ,
+                        Typ::Named(raw)
+                            if crate::core_ir::rust_references::decode(raw)
+                                .is_some_and(|r| r.mutable)
+                    )
+                    && matches!(expr, Expr::Index { .. })
+                {
+                    crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &record)?;
+                }
                 lower_record_address(emitter, ctx, expr, RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::str64(RAX, pointer as u16));
                 return Ok(());
@@ -1897,7 +1926,7 @@ fn lower_stmt(
                 let typ =
                     scalar_expr_type(array, ctx).ok_or("x86_64-lower: unknown record array")?;
                 let FlatRecordArray { fields: schema, .. } =
-                    record_array_fields(ctx.structs, &typ)?
+                    flat_record_array_fields(ctx.structs, &typ)?
                         .ok_or("x86_64-lower: field store requires a flat record array")?;
                 let field = schema
                     .iter()
@@ -1960,6 +1989,11 @@ fn lower_stmt(
             emitter.emit_insns(&x86_64::str64(RAX, field_offset as u16));
             Ok(())
         }
+        // A discarded initializer has no destination local. Materialize it in
+        // temporary storage as for a by-value argument, including field effects.
+        Stmt::Expr(expr @ Expr::StructInit { .. }) => {
+            lower_call_argument(emitter, ctx, expr, RAX, pending_calls)
+        }
         Stmt::Expr(expr) => {
             lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
             Ok(())
@@ -1971,7 +2005,7 @@ fn lower_stmt(
                 && let Some(FlatRecordArray {
                     name,
                     fields: schema,
-                }) = record_array_fields(ctx.structs, &typ)?
+                }) = flat_record_array_fields(ctx.structs, &typ)?
             {
                 if scalar_expr_type(value, ctx).map(|typ| typ.canonical()) != Some(Typ::Named(name))
                 {
@@ -2929,7 +2963,16 @@ fn scalar_expr_type_with_bindings(
             }
             Some(typ)
         }
-        Expr::Call { callee, .. } => match callee.as_ref() {
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if name == crate::core_ir::rust_arrays::JOIN_STRINGS => {
+                Some(Typ::String)
+            }
+            Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
+                crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    scalar_expr_type_with_bindings(args.first()?, ctx, bindings)?,
+                )
+            }
             Expr::Ident(name) => ctx
                 .functions
                 .get(name)
@@ -3597,29 +3640,22 @@ fn lower_builtin_call(
             if scalar_expr_type(&args[0], ctx).map(|typ| typ.canonical()) != Some(Typ::Int) {
                 return Err("x86_64-lower: vector allocation capacity must be an integer".into());
             }
-            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
+            if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+                || x86_64::is_32bit()
+                || ctx.is_interrupt
+            {
                 return Err(
-                    "x86_64-lower: vector allocation requires the 64-bit JIT runtime".into(),
+                    "x86_64-lower: vector allocation requires a hosted 64-bit runtime".into(),
                 );
             }
             lower_expr_into(emitter, ctx, &args[0], RSI, pending_calls)?;
-            emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-            emitter.emit_insns(&x86_64::load_i64(
-                RAX,
-                crate::jit_runtime::reserve_array as *const () as i64,
-            ));
-            emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-            emitter.emit_insns(&x86_64::load_i64(10, -16));
-            emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-            emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-            emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-            emitter.emit_insns(&[0xFF, 0xD0]);
-            emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-            emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
-            let valid = emitter.len();
-            emitter.emit_insns(&x86_64::jcc_near(0x05, 0));
-            emit_failure_return(emitter, ctx)?;
-            emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+            emit_vector_call(
+                emitter,
+                ctx,
+                pending_calls,
+                crate::jit_runtime::reserve_array as *const () as *const u8,
+                "@rt_in_vec_reserve",
+            )?;
             if target_reg != RAX {
                 emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
             }
@@ -4434,8 +4470,24 @@ fn lower_call_args(
     for (index, arg) in args.iter().enumerate() {
         let slot = ctx.alloc_slot();
         if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
-            && crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+            && let Some(Typ::Named(name)) = crate::core_ir::rust_references::aggregate_referent(typ)
         {
+            let mutable = matches!(
+                typ,
+                Typ::Named(raw)
+                    if crate::core_ir::rust_references::decode(raw).is_some_and(|r| r.mutable)
+            );
+            let referent = match arg {
+                Expr::Unary { op, expr }
+                    if crate::core_ir::rust_references::value_kind(op).is_some() =>
+                {
+                    expr.as_ref()
+                }
+                value => value,
+            };
+            if mutable && matches!(referent, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             lower_record_address(emitter, ctx, arg, RAX, pending_calls)?;
         } else if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
             && record_array_fields(ctx.structs, typ)?.is_some()
@@ -4467,7 +4519,9 @@ fn lower_call_args(
                 .unwrap_or_else(|| ctx.alloc_slot());
             emitter.emit_insns(&x86_64::mov_rr(RAX, RBP));
             emitter.emit_insns(&x86_64::sub_rmi32(RAX, base as i32 + 8));
-        } else if matches!(params.as_ref().and_then(|params| params.get(index)), Some((name, Typ::Named(_))) if name == "self")
+        } else if let Some((param_name, Typ::Named(struct_name))) =
+            params.as_ref().and_then(|params| params.get(index))
+            && param_name == "self"
             && let Expr::Index {
                 base,
                 index: element_index,
@@ -4481,6 +4535,7 @@ fn lower_call_args(
             {
                 return Err("x86_64-lower: indexed receiver type mismatch".into());
             }
+            crate::native_emit::struct_layout::flat_record_fields(ctx.structs, struct_name)?;
             let slots = stage_record_index(emitter, ctx, base, element_index, pending_calls)?;
             load_record_index_address(emitter, ctx, slots)?;
         } else if matches!(params.as_ref().and_then(|params| params.get(index)), Some((name, Typ::Named(_))) if name == "self")
@@ -4530,6 +4585,34 @@ fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut 
     emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
 }
 
+/// Both runtimes return a replacement header, or null on allocation failure.
+fn emit_vector_call(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    pending_calls: &mut Vec<PendingCall>,
+    jit: *const u8,
+    linux: &str,
+) -> Result<(), String> {
+    if ctx.runtime == RuntimeAbi::Jit {
+        emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
+        emit_aligned_host_call(emitter, jit);
+    } else {
+        emit_aligned_register_call(emitter, |e| {
+            pending_calls.push(PendingCall {
+                site: e.len(),
+                target: linux.into(),
+            });
+            e.emit_insns(&x86_64::call_rel32(0));
+        });
+    }
+    emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
+    let valid = emitter.len();
+    emitter.emit_insns(&x86_64::jcc_near(5, 0));
+    emit_failure_return(emitter, ctx)?;
+    emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+    Ok(())
+}
+
 fn lower_call_expr(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -4548,6 +4631,81 @@ fn lower_call_expr(
         }
     };
 
+    let shadowed = || {
+        ctx.functions.contains_key(&target_name)
+            || ctx.locals.contains_key(&target_name)
+            || ctx.globals.contains_key(&target_name)
+            || ctx.scalar_types.contains_key(&target_name)
+    };
+    if target_name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+        use x86_64 as x;
+        let [receiver, separator] = args else {
+            return Err("x86_64-lower: Rust slice join requires two arguments".into());
+        };
+        // Value spilling may have saved the checked slice before an effectful separator.
+        let checked_view = match receiver {
+            Expr::Ident(name) => ctx.locals.contains_key(name),
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name)
+                if crate::core_ir::rust_arrays::slice_arity(name).is_some()),
+            _ => false,
+        };
+        if !checked_view
+            || shadowed()
+            || scalar_expr_type(receiver, ctx).map(|t| t.canonical())
+                != Some(Typ::Array(Box::new(Typ::String)))
+            || scalar_expr_type(separator, ctx).map(|t| t.canonical()) != Some(Typ::String)
+        {
+            return Err("x86_64-lower: invalid Rust slice join".into());
+        }
+        if x::is_32bit()
+            || ctx.is_interrupt
+            || ctx.string_layout != X86StringLayout::Instring
+            || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+        {
+            return Err(
+                "x86_64-lower: Rust slice join requires hosted 64-bit Instring storage".into(),
+            );
+        }
+        lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
+        // in_vec_join takes (inline slots, count, separator). Null denotes an empty slice.
+        emitter.emit_insns(&x::mov_rr(RDX, RSI));
+        emitter.emit_insns(&x::zero_reg(RSI));
+        emitter.emit_insns(&x::test_rr(RDI, RDI));
+        let empty = emitter.len();
+        emitter.emit_insns(&x::jcc_near(4, 0));
+        emitter.emit_insns(&x::mov_r_m(RSI, RDI, 0));
+        emitter.emit_insns(&x::add_rmi8(RDI, 16));
+        emitter.patch_u32(empty + 2, emitter.len() - empty - 6);
+        if ctx.runtime == RuntimeAbi::Jit {
+            emit_aligned_host_call(
+                emitter,
+                crate::native_stdlib::in_vec_join as *const () as *const u8,
+            );
+        } else {
+            emit_aligned_register_call(emitter, |e| {
+                pending_calls.push(PendingCall {
+                    site: e.len(),
+                    target: "@rt_in_vec_join".into(),
+                });
+                e.emit_insns(&x::call_rel32(0));
+            });
+        }
+        if target_reg != RAX {
+            emitter.emit_insns(&x::mov_rr(target_reg, RAX));
+        }
+        return Ok(());
+    }
+    if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(&target_name) {
+        if args.len() != arity
+            || shadowed()
+            || args[1..]
+                .iter()
+                .any(|bound| scalar_expr_type(bound, ctx).map(|t| t.canonical()) != Some(Typ::Int))
+        {
+            return Err("x86_64-lower: invalid Rust slice operation".into());
+        }
+        return lower_shared_slice(emitter, ctx, target_reg, args, &target_name, pending_calls);
+    }
     if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(&target_name) {
         let [value] = args else {
             return Err("x86_64-lower: Box allocation requires one value".into());
@@ -4679,8 +4837,11 @@ fn lower_call_expr(
         {
             return Err("x86_64-lower: vector mutation requires matching scalar elements".into());
         }
-        if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
-            return Err("x86_64-lower: vector mutation requires the 64-bit JIT runtime".into());
+        if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+            || x86_64::is_32bit()
+            || ctx.is_interrupt
+        {
+            return Err("x86_64-lower: vector mutation requires a hosted 64-bit runtime".into());
         }
         let (root, path) = crate::native_emit::lower::field_path(vector)
             .ok_or("x86_64-lower: vector mutation requires addressable storage")?;
@@ -4717,27 +4878,18 @@ fn lower_call_expr(
         lower_expr_into(emitter, ctx, &args[1], RDX, pending_calls)?;
         emitter.emit_insns(&x86_64::ldr64(RSI, saved as u16));
         emitter.emit_insns(&x86_64::mov_r_m(RSI, RSI, 0));
-        emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-        emitter.emit_insns(&x86_64::load_i64(
-            RAX,
-            if target_name == "vector-extend" {
-                crate::jit_runtime::extend_array as *const () as i64
-            } else {
-                crate::jit_runtime::push_array as *const () as i64
-            },
-        ));
-        emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-        emitter.emit_insns(&x86_64::load_i64(10, -16));
-        emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-        emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-        emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-        emitter.emit_insns(&[0xFF, 0xD0]);
-        emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-        emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
-        let valid = emitter.len();
-        emitter.emit_insns(&x86_64::jcc_near(0x05, 0));
-        emit_failure_return(emitter, ctx)?;
-        emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+        let (jit, linux) = if target_name == "vector-extend" {
+            (
+                crate::jit_runtime::extend_array as *const (),
+                "@rt_in_vec_extend",
+            )
+        } else {
+            (
+                crate::jit_runtime::push_array as *const (),
+                "@rt_in_vec_push",
+            )
+        };
+        emit_vector_call(emitter, ctx, pending_calls, jit.cast(), linux)?;
         emitter.emit_insns(&x86_64::ldr64(RCX, saved as u16));
         emitter.emit_insns(&x86_64::mov_m_r(RCX, 0, RAX));
         emitter.emit_insns(&x86_64::zero_reg(target_reg));
@@ -5655,11 +5807,14 @@ fn lower_unary_expr(
         }
         return Ok(());
     }
-    if crate::core_ir::rust_references::value_kind(op).is_some() {
+    if let Some(mutable) = crate::core_ir::rust_references::value_kind(op) {
         if let Some(Typ::Named(name)) = scalar_expr_type(expr, ctx)
             .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
             && ctx.structs.contains_key(&name)
         {
+            if mutable && matches!(expr, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             return lower_record_address(emitter, ctx, expr, target_reg, pending_calls);
         }
         return lower_expr_into(emitter, ctx, expr, target_reg, pending_calls);
@@ -5715,33 +5870,23 @@ fn lower_unary_expr(
     if let Some(count) = crate::core_ir::array_copy::count(op) {
         return lower_array_copy(emitter, ctx, target_reg, expr, count, pending_calls);
     }
-    if op == "vector-clone"
-        && !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
-    {
-        return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+    if op == "vector-clone" {
+        if !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
+        {
+            return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+        }
+        // Cloning a scalar vector copies its live words, not its spare capacity.
+        return lower_shared_slice(
+            emitter,
+            ctx,
+            target_reg,
+            std::slice::from_ref(expr),
+            crate::core_ir::rust_arrays::TO_VEC,
+            pending_calls,
+        );
     }
     lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
     match op {
-        "vector-clone" => {
-            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
-                return Err("x86_64-lower: vector clone requires the 64-bit JIT runtime".into());
-            }
-            emitter.emit_insns(&x86_64::mov_r_m(RDX, RAX, 0));
-            emitter.emit_insns(&x86_64::mov_rr(RSI, RAX));
-            emitter.emit_insns(&x86_64::add_rmi8(RSI, 16));
-            emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-            emitter.emit_insns(&x86_64::load_i64(
-                RAX,
-                crate::jit_runtime::clone_array as *const () as i64,
-            ));
-            emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-            emitter.emit_insns(&x86_64::load_i64(10, -16));
-            emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-            emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-            emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-            emitter.emit_insns(&[0xFF, 0xD0]);
-            emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-        }
         "float-cast-f32" | "float-cast-f64" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: floating width cast needs Float".into());
@@ -5836,10 +5981,10 @@ struct FlatRecordArray {
     fields: Vec<(String, Typ)>,
 }
 
-/// Fixed arrays keep word slots; flat record slots hold independent payloads.
-fn record_array_fields(
+fn record_array_fields_with(
     structs: &HashMap<String, Vec<(String, Typ)>>,
     typ: &Typ,
+    layout: fn(&HashMap<String, Vec<(String, Typ)>>, &str) -> Result<Vec<(String, Typ)>, String>,
 ) -> Result<Option<FlatRecordArray>, String> {
     let Typ::Array(item) = typ.canonical() else {
         return Ok(None);
@@ -5860,11 +6005,35 @@ fn record_array_fields(
     if x86_64::is_32bit() {
         return Err("x86_64-lower: record arrays require 64-bit mode".into());
     }
-    let fields = crate::native_emit::struct_layout::flat_record_fields(structs, name)?;
+    let fields = layout(structs, name)?;
     Ok(Some(FlatRecordArray {
         name: name.clone(),
         fields,
     }))
+}
+
+/// Strict flat-record admission for global storage, returns, and writes.
+fn flat_record_array_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    typ: &Typ,
+) -> Result<Option<FlatRecordArray>, String> {
+    record_array_fields_with(
+        structs,
+        typ,
+        crate::native_emit::struct_layout::flat_record_fields,
+    )
+}
+
+/// Fixed arrays keep word slots; local record slots hold independent payloads.
+fn record_array_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    typ: &Typ,
+) -> Result<Option<FlatRecordArray>, String> {
+    record_array_fields_with(
+        structs,
+        typ,
+        crate::native_emit::struct_layout::local_record_array_fields,
+    )
 }
 
 fn stage_record_index(
@@ -5989,6 +6158,196 @@ fn lower_array_elem_read(
     emitter.patch_u32(end + 1, emitter.len() - end - 5);
     if target_reg != RAX {
         emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+    }
+    Ok(())
+}
+
+// RSI addresses the payload; RCX..RAX is the remaining byte range. Probe
+// with r8 so a partial UTF-8 match never advances either edge.
+fn trim_bounds(e: &mut CodeEmitter) {
+    use x86_64 as x;
+    for (edge, limit, backwards) in [(RCX, RAX, false), (RAX, RCX, true)] {
+        let head = e.len();
+        e.emit_insns(&x::mov_rr(8, edge));
+        e.emit_insns(&x::xor_rr(9, 9));
+        let mut done = Vec::new();
+        let mut matched = Vec::new();
+        for words in crate::core_ir::rust_arrays::whitespace_words(backwards) {
+            if words.is_empty() {
+                break;
+            }
+            e.emit_insns(&x::cmp_rr(8, limit));
+            done.push(e.len());
+            e.emit_insns(&x::jcc_near(4, 0));
+            if backwards {
+                e.emit_insns(&x::sub_rmi8(8, 1));
+            }
+            e.emit_insns(&x::mov_rr(RDI, RSI));
+            e.emit_insns(&x::add_rr(RDI, 8));
+            e.emit_insns(&x::movzx_m8(RDI, RDI));
+            if !backwards {
+                e.emit_insns(&x::add_rmi8(8, 1));
+            }
+            e.emit_insns(&x::shl_reg_imm(9, 8));
+            e.emit_insns(&x::or_rr(9, RDI));
+            for &word in words {
+                e.emit_insns(&x::load_i64(RDI, word));
+                e.emit_insns(&x::cmp_rr(9, RDI));
+                matched.push(e.len());
+                e.emit_insns(&x::jcc_near(4, 0));
+            }
+        }
+        let miss = e.len();
+        e.emit_insns(&x::jmp_rel32(0));
+        for site in matched {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+        e.emit_insns(&x::mov_rr(edge, 8));
+        e.emit_insns(&x::jmp_rel32(head as i32 - e.len() as i32 - 5));
+        e.patch_u32(miss + 1, e.len() - miss - 5);
+        for site in done {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+    }
+}
+
+/// x86 sequences have inline payloads, not a separate data pointer. Only a
+/// shared range can be materialized without losing writes to the receiver.
+fn lower_shared_slice(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    target: u8,
+    args: &[Expr],
+    op: &str,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<(), String> {
+    use x86_64 as x;
+    let view = scalar_expr_type(&args[0], ctx)
+        .and_then(|base| crate::core_ir::rust_arrays::slice_type(op, base))
+        .ok_or("x86_64-lower: unsupported Rust slice receiver")?;
+    if matches!(&view, Typ::Vector(item) if **item == Typ::String) {
+        return Err("x86_64-lower: slice to_vec needs owned String copies".into());
+    }
+    let inclusive = op == crate::core_ir::rust_arrays::SLICE_INCLUSIVE;
+    let string = view == Typ::String;
+    if x::is_32bit()
+        || ctx.is_interrupt
+        || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+        || (string && ctx.string_layout != X86StringLayout::Instring)
+    {
+        return Err("x86_64-lower: Rust slices require hosted 64-bit sequence storage".into());
+    }
+    if ctx.runtime == RuntimeAbi::Linux && ctx.functions.contains_key("malloc") {
+        return Err("x86_64-lower: Rust slice allocation cannot use a shadowed malloc".into());
+    }
+    let slot = |ctx: &mut LowerCtx<'_>| {
+        u16::try_from(ctx.alloc_slot()).map_err(|_| "x86_64-lower: slice spill frame is too large")
+    };
+    let source = slot(ctx)?;
+    let length = slot(ctx)?;
+    lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+    emitter.emit_insns(&x::str64(RAX, source));
+    // Both trim and to_vec start with the full inline payload.
+    if let Some(start) = args.get(1) {
+        lower_expr_into(emitter, ctx, start, RAX, pending_calls)?;
+    } else {
+        emitter.emit_insns(&x::xor_rr(RAX, RAX));
+    }
+    emitter.emit_insns(&x::str64(RAX, length));
+    if let Some(end) = args.get(2) {
+        lower_expr_into(emitter, ctx, end, RAX, pending_calls)?;
+    }
+    emitter.emit_insns(&x::ldr64(RSI, source));
+    emitter.emit_insns(&x::ldr64(RCX, length));
+    // A null header denotes the empty sequence. Never read its length word.
+    emitter.emit_insns(&x::load_i64(RDX, 0));
+    emitter.emit_insns(&x::test_rr(RSI, RSI));
+    let empty = emitter.len();
+    emitter.emit_insns(&x::jcc_near(4, 0));
+    emitter.emit_insns(&x::mov_r_m(RDX, RSI, 0));
+    emitter.patch_u32(empty + 2, emitter.len() - empty - 6);
+    // Trap on invalid bounds rather than returning a scalar that a caller
+    // could mistake for a header. Unsigned checks precede inclusive addition.
+    let require = |e: &mut CodeEmitter, condition| {
+        e.emit_insns(&x::jcc(condition, 2));
+        e.emit_insns(&[0x0f, 0x0b]); // ud2
+    };
+    if args.len() < 3 {
+        emitter.emit_insns(&x::mov_rr(RAX, RDX));
+    } else {
+        emitter.emit_insns(&x::cmp_rr(RAX, RDX));
+        require(emitter, if inclusive { 2 } else { 6 }); // below / below or equal
+        if inclusive {
+            emitter.emit_insns(&x::add_rmi8(RAX, 1));
+        }
+    }
+    emitter.emit_insns(&x::cmp_rr(RCX, RAX));
+    require(emitter, 6);
+    let header = if string { 8 } else { 16 };
+    emitter.emit_insns(&x::add_rmi8(RSI, header));
+    if string {
+        if op == crate::core_ir::rust_arrays::TRIM {
+            trim_bounds(emitter);
+        }
+        for offset in [RCX, RAX] {
+            emitter.emit_insns(&x::cmp_rr(offset, RDX));
+            let end = emitter.len();
+            emitter.emit_insns(&x::jcc_near(4, 0));
+            emitter.emit_insns(&x::mov_rr(RDI, RSI));
+            emitter.emit_insns(&x::add_rr(RDI, offset));
+            emitter.emit_insns(&x::movzx_m8(RDI, RDI));
+            emitter.emit_insns(&x::shr_reg_imm(RDI, 6));
+            emitter.emit_insns(&x::cmp_rmi8(RDI, 2)); // UTF-8 continuation: 10xxxxxx
+            require(emitter, 5);
+            emitter.patch_u32(end + 2, emitter.len() - end - 6);
+        }
+    }
+    emitter.emit_insns(&x::sub_rr(RAX, RCX));
+    if !string {
+        emitter.emit_insns(&x::shl_reg_imm(RCX, 3));
+    }
+    emitter.emit_insns(&x::add_rr(RSI, RCX));
+    emitter.emit_insns(&x::str64(RSI, source));
+    emitter.emit_insns(&x::str64(RAX, length));
+    if ctx.runtime == RuntimeAbi::Jit {
+        emitter.emit_insns(&x::mov_rr(RDI, 15));
+        emitter.emit_insns(&x::mov_rr(RSI, RAX));
+        if string {
+            // The arena reserves two header words, one more than a string needs.
+            emitter.emit_insns(&x::shr_reg_imm(RSI, 3));
+        }
+        emit_aligned_host_call(
+            emitter,
+            crate::jit_runtime::allocate_array as *const () as *const u8,
+        );
+    } else {
+        emitter.emit_insns(&x::mov_rr(RDI, RAX));
+        if !string {
+            emitter.emit_insns(&x::shl_reg_imm(RDI, 3));
+        }
+        emitter.emit_insns(&x::add_rmi8(RDI, header));
+        emit_aligned_register_call(emitter, |e| {
+            pending_calls.push(PendingCall {
+                site: e.len(),
+                target: "malloc".into(),
+            });
+            e.emit_insns(&x::call_rel32(0));
+        });
+        emitter.emit_insns(&x::test_rr(RAX, RAX));
+        require(emitter, 5);
+    }
+    emitter.emit_insns(&x::ldr64(RSI, source));
+    emitter.emit_insns(&x::ldr64(RCX, length));
+    emitter.emit_insns(&x::mov_m_r(RAX, 0, RCX));
+    if !string {
+        emitter.emit_insns(&x::mov_m_r(RAX, 8, RCX));
+        emitter.emit_insns(&x::shl_reg_imm(RCX, 3));
+    }
+    emitter.emit_insns(&x::mov_rr(RDI, RAX));
+    emitter.emit_insns(&x::add_rmi8(RDI, header));
+    emitter.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+    if target != RAX {
+        emitter.emit_insns(&x::mov_rr(target, RAX));
     }
     Ok(())
 }
@@ -6240,6 +6599,11 @@ fn lower_typed_sequence_value(
     target: u8,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if let Expr::Unary { op, expr } = expr
+        && crate::core_ir::rust_references::value_kind(op).is_some()
+    {
+        return lower_typed_sequence_value(emitter, ctx, expr, typ, target, pending_calls);
+    }
     let record = record_array_fields(ctx.structs, typ)?;
     if record.is_some()
         && matches!(
@@ -6511,12 +6875,6 @@ where
             let empty = ctx.empty_struct_bases.clone();
             let lowered = (|| {
                 for stmt in body {
-                    if let Stmt::Declare(name, _) = stmt {
-                        ctx.locals.remove(name);
-                        ctx.receiver_pointers.remove(name);
-                        ctx.empty_struct_bases.remove(name);
-                        alloc_declared_locals(ctx, std::slice::from_ref(stmt))?;
-                    }
                     if let Stmt::Let(name, typ, value) = stmt {
                         let resolved = typ
                             .clone()
@@ -6526,6 +6884,13 @@ where
                         ctx.receiver_pointers.remove(name);
                         ctx.empty_struct_bases.remove(name);
                         ctx.alloc_local(name, &resolved)?;
+                    } else {
+                        if let Stmt::Declare(name, _) = stmt {
+                            ctx.locals.remove(name);
+                            ctx.receiver_pointers.remove(name);
+                            ctx.empty_struct_bases.remove(name);
+                        }
+                        alloc_declared_locals(ctx, std::slice::from_ref(stmt))?;
                     }
                     lower_stmt(emitter, ctx, stmt, pending_calls)?;
                 }
@@ -6742,11 +7107,13 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
 
     #[test]
     fn a_function_the_entry_cannot_reach_keeps_a_trap_instead_of_failing_the_module() {
-        use crate::compiler::rust_front::parse_rust_source;
-        // The match pattern of `parse_base` has no lowering on this backend.
-        let refused = "fn parse_base(value:&str)->i64{if let Some(stripped)=value.strip_prefix(\"0x\"){stripped.len() as i64}else{0}}";
-        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
-        let result = lower_jit_module(&module, "main").unwrap();
+        use crate::in_lang_parse::parse_in_source;
+        // Keep an unlowered variant pattern at the backend boundary. Rust's
+        // strip_prefix now resolves Some before native lowering.
+        let refused =
+            "fn parse_base()->Int { match 5 { Some(_) {return 1;} _ {return 0;} } return 0; }";
+        let unused = parse_in_source(&format!("{refused}\nfn main()->Int{{return 42;}}")).unwrap();
+        let result = lower_jit_module(&unused, "main").unwrap();
         let [degradation] = result.degradations.as_slice() else {
             panic!("{:?}", result.degradations)
         };
@@ -6756,9 +7123,17 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
             "{degradation:?}"
         );
         assert!(!degradation.reachable, "{degradation:?}");
+        let (_, offset) = result
+            .exports
+            .iter()
+            .find(|(name, _)| name == "parse_base")
+            .unwrap();
+        assert!(result.code[*offset as usize..].starts_with(&[0x0f, 0x0b])); // UD2
         // Reached from the entry, the same trap is marked as reachable.
-        let module =
-            parse_rust_source(&format!("{refused}fn main()->i64{{parse_base(\"0x10\")}}")).unwrap();
+        let module = parse_in_source(&format!(
+            "{refused}\nfn main()->Int{{return parse_base();}}"
+        ))
+        .unwrap();
         let result = lower_jit_module(&module, "main").unwrap();
         assert!(
             result.degradations.iter().any(|degradation| {
@@ -6768,23 +7143,46 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
             result.degradations
         );
         // The entry itself has no trap to fall back on and must lower.
-        let module = parse_rust_source(
-            "fn main()->i64{if let Some(stripped)=\"0x\".strip_prefix(\"0x\"){stripped.len() as i64}else{0}}",
-        )
-        .unwrap();
         assert!(
-            lower_jit_module(&module, "main")
+            lower_jit_module(&unused, "parse_base")
                 .err()
                 .is_some_and(|reason| reason.contains("unsupported match pattern"))
         );
         // An image or executable written to a file holds every function, so
         // it still refuses one that cannot be lowered.
-        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
         assert!(
-            lower_module(&module, "main")
+            lower_module(&unused, "main")
                 .err()
                 .is_some_and(|reason| reason.contains("unsupported match pattern"))
         );
+    }
+
+    #[test]
+    fn only_the_owned_jit_can_isolate_an_unreachable_rust_contract() {
+        let fixture = include_str!("../../tests/fixtures/rust_integer_inference_selfhost.rs");
+        let parsed = crate::compiler::rust_front::parse_rust_source(fixture).unwrap();
+        let module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+        let result = lower_jit_module(&module, "main").unwrap();
+        assert!(
+            result
+                .degradations
+                .iter()
+                .any(|item| { item.function == "lua_string_literal" && !item.reachable }),
+            "{:?}",
+            result.degradations
+        );
+        for error in [
+            lower_module(&module, "main").err(),
+            lower_jit_module(&module, "lua_string_literal").err(),
+        ] {
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("source-type-proof:")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -7153,6 +7551,137 @@ fn main()->Int {return 42;}
             .unwrap()
             .contains("hosted 64-bit Instring")
         );
+    }
+
+    #[test]
+    fn rust_slice_join_requires_checked_arguments_and_hosted_storage() {
+        use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+        let slice = |items| Expr::Call {
+            callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+            args: vec![Expr::ArrayLit(items), Expr::IntLit(1)],
+        };
+        let parts = slice(
+            ["omit", "π\0", "", "z"]
+                .into_iter()
+                .map(|s| Expr::StringLit(s.into()))
+                .collect(),
+        );
+        let sep = Expr::StringLit("::".into());
+        let module = |args| {
+            UnifiedModule::new(vec![Decl::Function {
+                name: "main".into(),
+                type_params: vec![],
+                params: vec![],
+                ret: Typ::String,
+                body: vec![Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident(JOIN_STRINGS.into())),
+                    args,
+                }))],
+            }])
+        };
+        let mut valid = module(vec![parts.clone(), sep.clone()]);
+        assert!(lower_module(&valid, "main").unwrap().externs.is_empty());
+        let linux = lower_linux_module(&valid, "main", 0).unwrap();
+        assert!(linux.externs.iter().any(|s| s == "@rt_in_vec_join"));
+        let mut spilled = module(vec![Expr::Ident("view".into()), sep.clone()]);
+        let Decl::Function { body, .. } = &mut spilled.decls[0] else {
+            unreachable!()
+        };
+        body.insert(
+            0,
+            Stmt::Let(
+                "view".into(),
+                Some(Typ::Array(Box::new(Typ::String))),
+                parts.clone(),
+            ),
+        );
+        let jit = lower_module(&spilled, "main").unwrap();
+        assert!(jit.externs.is_empty());
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            let mut runtime = crate::jit_runtime::JitRuntime::new();
+            let relocations: Vec<_> = jit
+                .relocations
+                .iter()
+                .map(|&s| (s, jit.codegen_base))
+                .collect();
+            runtime
+                .load(
+                    &jit.code,
+                    &[("main".into(), jit.entry_offset, 0)],
+                    &relocations,
+                )
+                .unwrap();
+            let result = unsafe { runtime.invoke("main", &[]) }.unwrap() as *const u8;
+            let expected = "π\0::::z".as_bytes();
+            assert!(!result.is_null());
+            unsafe {
+                assert_eq!(result.cast::<u64>().read(), expected.len() as u64);
+                assert_eq!(
+                    std::slice::from_raw_parts(result.add(8), expected.len()),
+                    expected
+                );
+            }
+        }
+        lower_linux_module(&spilled, "main", 0).unwrap();
+        let Decl::Function { params, .. } = &mut spilled.decls[0] else {
+            unreachable!()
+        };
+        params.push((JOIN_STRINGS.into(), Typ::Int));
+        assert!(lower_module(&spilled, "main").is_err());
+        for (layout, runtime) in [
+            (X86StringLayout::Cstring, RuntimeAbi::Jit),
+            (X86StringLayout::Instring, RuntimeAbi::Freestanding),
+            (X86StringLayout::Instring, RuntimeAbi::Sci),
+        ] {
+            let error = lower_module_impl(&valid, "main", 0, 0, layout, runtime, false, false)
+                .err()
+                .unwrap();
+            assert!(error.contains("join requires hosted"), "{error}");
+        }
+        let old = x86_64::is_32bit();
+        x86_64::set_32bit(true);
+        let refused = lower_module(&valid, "main");
+        x86_64::set_32bit(old);
+        assert!(refused.is_err());
+        for args in [
+            vec![],
+            vec![parts, Expr::IntLit(1)],
+            vec![slice(vec![Expr::IntLit(1)]), sep.clone()],
+            vec![Expr::ArrayLit(vec![sep.clone()]), sep.clone()],
+            vec![sep.clone(), sep],
+        ] {
+            assert!(lower_linux_module(&module(args), "main", 0).is_err());
+        }
+        valid.decls.push(Decl::Function {
+            name: JOIN_STRINGS.into(),
+            type_params: vec![],
+            params: vec![],
+            ret: Typ::String,
+            body: vec![Stmt::Return(Some(Expr::StringLit("shadow".into())))],
+        });
+        assert!(lower_linux_module(&valid, "main", 0).is_err());
+    }
+
+    #[test]
+    fn shared_rust_slices_require_hosted_storage() {
+        let module = crate::compiler::rust_front::parse_rust_source(
+            "fn main()->i64{let s=\"aπb\";s[1..3].len() as i64}",
+        )
+        .unwrap();
+        for (layout, runtime) in [
+            (X86StringLayout::Cstring, RuntimeAbi::Jit),
+            (X86StringLayout::Instring, RuntimeAbi::Freestanding),
+            (X86StringLayout::Instring, RuntimeAbi::Sci),
+        ] {
+            let error = lower_module_impl(&module, "main", 0, 0, layout, runtime, false, false)
+                .err()
+                .unwrap();
+            assert!(error.contains("Rust slices require hosted"), "{error}");
+        }
+        let result = lower_linux_module(&module, "main", 0).unwrap();
+        assert!(result.degradations.is_empty());
+        assert_eq!(result.externs, ["malloc"]);
     }
 
     #[test]
@@ -8098,6 +8627,18 @@ mod profile_smoke_tests {
 
 #[cfg(test)]
 #[test]
+fn lowers_discarded_enum_initializer() {
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] enum Flag { On } impl Copy for Flag {} fn main() -> i64 { let _ = Flag::On; 42 }",
+    )
+    .unwrap();
+    let module =
+        crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+    lower_module(&module, "main").expect("discarded enum initializer needs temporary storage");
+}
+
+#[cfg(test)]
+#[test]
 fn lowers_nested_scalar_struct_copies() {
     let module = crate::in_lang_parse::parse_in_source("struct Inner { Int x }\nstruct Outer { Inner inner }\nfn main() -> Int { var source: Outer = Outer { inner: Inner { x: 42 } }; var copied: Outer = source; return copied.inner.x; }").unwrap();
     lower_module(&module, "main").expect("nested scalar struct copy");
@@ -8447,6 +8988,217 @@ mod flat_record_array_tests {
         );
     }
 
+    #[test]
+    fn borrowed_nested_tagged_record_slices_lower_and_preserve_refusals() {
+        use crate::core_ir::rust_references;
+
+        let shared_e =
+            rust_references::value_type(rust_references::SHARED_VALUE, Typ::Named("E".into()))
+                .unwrap();
+        let mutable_e =
+            rust_references::value_type(rust_references::MUTABLE_VALUE, Typ::Named("E".into()))
+                .unwrap();
+        let e2_struct = Decl::Struct {
+            name: "E2".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("V_0".into(), Typ::String),
+            ],
+            type_params: vec![],
+        };
+        let e_struct = Decl::Struct {
+            name: "E".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("U_0".into(), Typ::String),
+                ("F_0".into(), Typ::Named("E2".into())),
+            ],
+            type_params: vec![],
+        };
+        let make_e = |tag: i64, u: &str, inner_tag: i64, v: &str| Expr::StructInit {
+            name: "E".into(),
+            fields: vec![
+                ("__discriminant".into(), Expr::IntLit(tag)),
+                ("U_0".into(), Expr::StringLit(u.into())),
+                (
+                    "F_0".into(),
+                    Expr::StructInit {
+                        name: "E2".into(),
+                        fields: vec![
+                            ("__discriminant".into(), Expr::IntLit(inner_tag)),
+                            ("V_0".into(), Expr::StringLit(v.into())),
+                        ],
+                    },
+                ),
+            ],
+        };
+
+        let structs = HashMap::from([
+            (
+                "E2".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("V_0".into(), Typ::String),
+                ],
+            ),
+            (
+                "E".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("U_0".into(), Typ::String),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+        ]);
+        let slice_e = Typ::Array(Box::new(Typ::Named("E".into())));
+        assert_eq!(
+            record_array_fields(&structs, &slice_e)
+                .unwrap()
+                .unwrap()
+                .fields,
+            vec![
+                ("__discriminant".into(), Typ::Int),
+                ("U_0".into(), Typ::String),
+                ("F_0.__discriminant".into(), Typ::Int),
+                ("F_0.V_0".into(), Typ::String),
+            ]
+        );
+        assert!(flat_record_array_fields(&structs, &slice_e).is_err());
+
+        let read_module = UnifiedModule::new(vec![
+            e2_struct.clone(),
+            e_struct.clone(),
+            Decl::Function {
+                name: "project".into(),
+                params: vec![("item".into(), slice_e.clone())],
+                ret: Typ::Int,
+                body: vec![
+                    Stmt::Let(
+                        "borrowed".into(),
+                        Some(shared_e),
+                        Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(Expr::Index {
+                                base: Box::new(Expr::Ident("item".into())),
+                                index: Box::new(Expr::IntLit(0)),
+                            }),
+                        },
+                    ),
+                    Stmt::Return(Some(Expr::Field {
+                        base: Box::new(Expr::Field {
+                            base: Box::new(Expr::Ident("borrowed".into())),
+                            name: "F_0".into(),
+                        }),
+                        name: "__discriminant".into(),
+                    })),
+                ],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![
+                    Stmt::Let(
+                        "v".into(),
+                        Some(Typ::Named("E".into())),
+                        make_e(1, "", 42, "two"),
+                    ),
+                    Stmt::Return(Some(Expr::Call {
+                        callee: Box::new(Expr::Ident("project".into())),
+                        args: vec![Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(Expr::ArrayLit(vec![Expr::Ident("v".into())])),
+                        }],
+                    })),
+                ],
+                type_params: vec![],
+            },
+        ]);
+        lower_module(&read_module, "main")
+            .expect("borrowed nested tagged enum slice lowers on x86_64");
+
+        // Global storage remains refused.
+        let mut global_module = read_module.clone();
+        global_module.decls.push(Decl::Global {
+            name: "GLOBAL_E".into(),
+            typ: slice_e.clone(),
+            init: Some(Box::new(Expr::ArrayLit(vec![make_e(1, "", 0, "two")]))),
+            mutable: false,
+            constant_value: false,
+        });
+        assert!(lower_module(&global_module, "main").is_err());
+
+        // Returning [E] remains refused.
+        let return_module = UnifiedModule::new(vec![
+            e2_struct,
+            e_struct,
+            Decl::Function {
+                name: "make".into(),
+                params: vec![],
+                ret: slice_e,
+                body: vec![Stmt::Return(Some(Expr::ArrayLit(vec![make_e(
+                    1, "", 0, "two",
+                )])))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+                type_params: vec![],
+            },
+        ]);
+        assert!(lower_module(&return_module, "main").is_err());
+
+        // Writes and mutable element borrows remain refused.
+        for (label, stmt) in [
+            (
+                "index write",
+                Stmt::IndexAssign {
+                    base: Expr::Ident("item".into()),
+                    index: Expr::IntLit(0),
+                    value: make_e(0, "a", 0, ""),
+                },
+            ),
+            (
+                "field write",
+                Stmt::FieldAssign {
+                    base: Expr::Index {
+                        base: Box::new(Expr::Ident("item".into())),
+                        index: Box::new(Expr::IntLit(0)),
+                    },
+                    name: "U_0".into(),
+                    value: Expr::StringLit("x".into()),
+                },
+            ),
+            (
+                "mutable borrow",
+                Stmt::Let(
+                    "mut_ref".into(),
+                    Some(mutable_e),
+                    Expr::Unary {
+                        op: rust_references::MUTABLE_VALUE.into(),
+                        expr: Box::new(Expr::Index {
+                            base: Box::new(Expr::Ident("item".into())),
+                            index: Box::new(Expr::IntLit(0)),
+                        }),
+                    },
+                ),
+            ),
+        ] {
+            let mut write_module = read_module.clone();
+            if let Decl::Function { body, .. } = &mut write_module.decls[2] {
+                body.insert(0, stmt);
+            }
+            assert!(
+                lower_module(&write_module, "main").is_err(),
+                "{label} must stay refused"
+            );
+        }
+    }
+
     #[cfg(all(unix, target_arch = "x86_64"))]
     #[test]
     fn flat_record_arrays_preserve_values_aliases_and_heap_lifetimes() {
@@ -8573,6 +9325,13 @@ mod empty_definition_export_tests {
         assert!(lowered.exports.iter().any(|(name, _)| name == "main"));
         assert!(lowered.exports.iter().any(|(name, _)| name == "helper"));
         assert!(!lowered.exports.iter().any(|(name, _)| name == "external"));
+        let error = lower_jit_module(&module, "external")
+            .err()
+            .expect("a declaration cannot serve as the JIT entry");
+        assert!(
+            error.contains("missing entry function `external`"),
+            "{error}"
+        );
     }
 }
 

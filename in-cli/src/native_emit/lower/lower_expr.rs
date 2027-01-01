@@ -240,11 +240,11 @@ pub(crate) fn lower_expr_into(
             if let Some(&pointer) = ctx.receiver_pointers.get(name) {
                 emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, pointer));
             } else if let Some(offset) = ctx.params.get(name) {
-                emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *offset));
+                emitter.emit_u32(ctx.load_word(rd, *offset));
             } else if let Some(slot) = ctx.locals.get(name) {
                 match slot {
                     LocalSlot::Scalar(offset) => {
-                        emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *offset));
+                        emitter.emit_u32(ctx.load_word(rd, *offset));
                     }
                     LocalSlot::ArrayParam { ptr_offset, .. } => {
                         emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *ptr_offset));
@@ -348,28 +348,27 @@ pub(crate) fn lower_expr_into(
                 };
                 return lower_expr_into(emitter, ctx, value, rd, functions, pending_calls, fn_name);
             }
-            // Multi-field struct: use call-arg temps as scratch space
-            let temp_base = ctx.acquire_call_arg_temps(fn_name)?;
-            let mut field_idx = 0u32;
-
-            let field_map: HashMap<&String, &Expr> = fields.iter().map(|(n, v)| (n, v)).collect();
-
-            for (field_name, field_typ) in &schema {
-                if matches!(field_typ, Typ::Int | Typ::Bool | Typ::String | Typ::Float) {
-                    let Some(&value) = field_map.get(field_name) else {
-                        emitter.emit_insns(&aarch64::load_i64(0, 0));
-                        emitter.emit_u32(aarch64::str64(
-                            0,
-                            aarch64::REG_SP,
-                            ctx.call_arg_temps[temp_base + field_idx as usize],
-                        ));
-                        field_idx += 1;
-                        continue;
-                    };
-                    lower_expr_into(emitter, ctx, value, 0, functions, pending_calls, fn_name)?;
-                    let off = ctx.call_arg_temps[temp_base + field_idx as usize];
-                    emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, off));
-                    field_idx += 1;
+            // The schema determines storage, but initializer effects run in source order.
+            let mut slots: HashMap<_, _> = schema
+                .iter()
+                .filter(|(_, typ)| matches!(typ, Typ::Int | Typ::Bool | Typ::String | Typ::Float))
+                .enumerate()
+                .map(|(index, (name, _))| (name, index))
+                .collect();
+            let temp_base = ctx.acquire_call_arg_slots(fn_name, slots.len().max(1))?;
+            for (field, value) in fields {
+                let Some(index) = slots.remove(field) else {
+                    continue;
+                };
+                lower_expr_into(emitter, ctx, value, 0, functions, pending_calls, fn_name)?;
+                let off = ctx.call_arg_temps[temp_base + index];
+                emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, off));
+            }
+            // Keep zero-fill deterministic for omitted fields.
+            for (field, _) in &schema {
+                if let Some(&index) = slots.get(field) {
+                    let off = ctx.call_arg_temps[temp_base + index];
+                    emitter.emit_u32(aarch64::str64(aarch64::REG_XZR, aarch64::REG_SP, off));
                 }
             }
             // Return pointer to first field
@@ -762,21 +761,30 @@ pub(crate) fn borrowed_field_place<'a>(
         .and_then(crate::core_ir::rust_references::aggregate_referent)
     {
         let fields = crate::native_emit::struct_layout::arm_fields(ctx.structs, &record)?;
-        let prefix = format!("{name}.");
-        let index = fields
-            .iter()
-            .position(|(field, _)| field == name || field.starts_with(&prefix))
-            .ok_or_else(|| format!("native-lower: unknown borrowed field `{record}.{name}`"))?;
-        let offset = index
-            .checked_mul(8)
-            .filter(|offset| *offset <= 4095)
-            .ok_or("native-lower: borrowed field exceeds AArch64 address offset subset")?;
+        let offset = borrowed_field_offset(&fields, &record, name)?;
         return Ok(Some((base, offset as u32)));
     }
     if let Expr::Field { base, name: parent } = base {
         return borrowed_field_place(ctx, base, &format!("{parent}.{name}"), functions);
     }
     Ok(None)
+}
+
+pub(crate) fn borrowed_field_offset(
+    fields: &[(String, Typ)],
+    record: &str,
+    name: &str,
+) -> Result<u16, String> {
+    let prefix = format!("{name}.");
+    let index = fields
+        .iter()
+        .position(|(field, _)| field == name || field.starts_with(&prefix))
+        .ok_or_else(|| format!("native-lower: unknown borrowed field `{record}.{name}`"))?;
+    let offset = index
+        .checked_mul(8)
+        .filter(|offset| *offset <= 4095)
+        .ok_or("native-lower: borrowed field exceeds AArch64 address offset subset")?;
+    Ok(offset as u16)
 }
 
 pub(crate) fn lower_field(
@@ -1115,6 +1123,38 @@ pub(crate) fn lower_array_copy(
     result
 }
 
+/// Clone the word slots of the (ptr, len, cap) in x0..x2. A caller with
+/// owned elements must also clone their payloads before exposing the result.
+pub(super) fn emit_vector_clone(emitter: &mut CodeEmitter, ctx: &mut LowerCtx<'_>, rd: u8) {
+    if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        let site = emitter.len();
+        emitter.emit_u32(aarch64::bl(0));
+        ctx.pending_inrt_calls.push(super::PendingInrtCall {
+            site,
+            target: crate::inrt::INRT_VECTOR_CLONE.into(),
+        });
+        if rd != 0 {
+            for index in (0u8..3).rev() {
+                emitter.emit_u32(aarch64::mov_reg64(rd + index, index));
+            }
+        }
+        return;
+    }
+    emitter.emit_u32(aarch64::mov_reg64(2, 1));
+    emitter.emit_u32(aarch64::mov_reg64(1, 0));
+    emitter.emit_u32(aarch64::mov_reg64(0, 27));
+    emitter.emit_insns(&aarch64::load_i64(
+        15,
+        crate::jit_runtime::clone_array as *const () as i64,
+    ));
+    emitter.emit_u32(0xD63F_0000 | (15 << 5));
+    let header = pick_scratch(&[rd, rd + 1, rd + 2]);
+    emitter.emit_u32(aarch64::mov_reg64(header, 0));
+    emitter.emit_u32(aarch64::ldr64(rd + 1, header, 0));
+    emitter.emit_u32(aarch64::ldr64(rd + 2, header, 8));
+    emitter.emit_u32(aarch64::add_imm64(rd, header, 16));
+}
+
 pub(crate) fn lower_unary(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -1150,11 +1190,14 @@ pub(crate) fn lower_unary(
         }
         return Ok(());
     }
-    if crate::core_ir::rust_references::value_kind(op).is_some() {
+    if let Some(mutable) = crate::core_ir::rust_references::value_kind(op) {
         if let Some(Typ::Named(name)) = native_expr_type(expr, ctx, functions)
             .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
             && ctx.structs.contains_key(&name)
         {
+            if mutable && matches!(expr, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             return super::lower_call::lower_struct_ptr_arg(
                 emitter,
                 ctx,
@@ -1214,33 +1257,7 @@ pub(crate) fn lower_unary(
             pending_calls,
             fn_name,
         )?;
-        if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
-            let site = emitter.len();
-            emitter.emit_u32(aarch64::bl(0));
-            ctx.pending_inrt_calls.push(super::PendingInrtCall {
-                site,
-                target: crate::inrt::INRT_VECTOR_CLONE.into(),
-            });
-            if rd != 0 {
-                for index in (0u8..3).rev() {
-                    emitter.emit_u32(aarch64::mov_reg64(rd + index, index));
-                }
-            }
-            return Ok(());
-        }
-        emitter.emit_u32(aarch64::mov_reg64(2, 1));
-        emitter.emit_u32(aarch64::mov_reg64(1, 0));
-        emitter.emit_u32(aarch64::mov_reg64(0, 27));
-        emitter.emit_insns(&aarch64::load_i64(
-            15,
-            crate::jit_runtime::clone_array as *const () as i64,
-        ));
-        emitter.emit_u32(0xD63F_0000 | (15 << 5));
-        let header = pick_scratch(&[rd, rd + 1, rd + 2]);
-        emitter.emit_u32(aarch64::mov_reg64(header, 0));
-        emitter.emit_u32(aarch64::ldr64(rd + 1, header, 0));
-        emitter.emit_u32(aarch64::ldr64(rd + 2, header, 8));
-        emitter.emit_u32(aarch64::add_imm64(rd, header, 16));
+        emit_vector_clone(emitter, ctx, rd);
         return Ok(());
     }
     if crate::core_ir::integer_cast_spec(op).is_some() {
@@ -1604,6 +1621,27 @@ pub(crate) fn lower_binary(
             fn_name,
         );
     }
+    if let Expr::IntLit(immediate @ 0..=4095) = rhs
+        && matches!(op, "+" | "+=" | "-" | "-=")
+    {
+        lower_expr_into(emitter, ctx, lhs, rd, functions, pending_calls, fn_name)?;
+        let encode = if matches!(op, "+" | "+=") {
+            aarch64::add_imm64
+        } else {
+            aarch64::sub_imm64
+        };
+        emitter.emit_u32(encode(rd, rd, *immediate as u16));
+        return Ok(());
+    }
+    // Keep the larger reciprocal sequence on the hot side of a loop only.
+    if !ctx.loop_branches.is_empty()
+        && matches!(op, "/" | "/=" | "%")
+        && let Expr::IntLit(divisor @ 1..) = rhs
+    {
+        lower_expr_into(emitter, ctx, lhs, rd, functions, pending_calls, fn_name)?;
+        lower_positive_divisor(emitter, rd, *divisor as u64, op == "%");
+        return Ok(());
+    }
     let (lhs_reg, rhs_reg) = lower_binary_operands(
         emitter,
         ctx,
@@ -1917,7 +1955,16 @@ fn native_expr_type_with_bindings(
             }
             Some(typ)
         }
-        Expr::Call { callee, .. } => match callee.as_ref() {
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if name == crate::core_ir::rust_arrays::JOIN_STRINGS => {
+                Some(Typ::String)
+            }
+            Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
+                crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    native_expr_type_with_bindings(args.first()?, ctx, functions, bindings)?,
+                )
+            }
             Expr::Ident(name) => functions
                 .get(name)
                 .or_else(|| {
@@ -2067,6 +2114,39 @@ fn lower_string_concat(
         emitter.emit_u32(aarch64::mov_reg64(rd, 0));
     }
     Ok(())
+}
+
+fn lower_positive_divisor(emitter: &mut CodeEmitter, rd: u8, divisor: u64, modulo: bool) {
+    if divisor == 1 {
+        if modulo {
+            emitter.emit_u32(aarch64::mov_zero64(rd));
+        }
+        return;
+    }
+    let quotient = pick_scratch(&[rd]);
+    let shift = divisor.ilog2();
+    if divisor.is_power_of_two() {
+        // Bias negative dividends by d - 1 before the arithmetic shift.
+        emitter.emit_u32(aarch64::asr_imm64(quotient, rd, 63));
+        emitter.emit_u32(aarch64::add_lsr64(quotient, rd, quotient, 64 - shift));
+        emitter.emit_u32(aarch64::asr_imm64(quotient, quotient, shift));
+    } else {
+        // The rounded-up reciprocal lies in [2^63, 2^64). Compensate for
+        // signed multiply-high, then round negative quotients toward zero.
+        let multiplier = (1_u128 << (64 + shift)).div_ceil(u128::from(divisor));
+        emitter.emit_insns(&aarch64::load_i64(quotient, multiplier as i64));
+        emitter.emit_u32(aarch64::smulh64(quotient, rd, quotient));
+        emitter.emit_u32(aarch64::add_reg64(quotient, quotient, rd));
+        emitter.emit_u32(aarch64::asr_imm64(quotient, quotient, shift));
+        emitter.emit_u32(aarch64::add_lsr64(quotient, quotient, rd, 63));
+    }
+    if modulo {
+        let rhs = pick_scratch(&[rd, quotient]);
+        emitter.emit_insns(&aarch64::load_i64(rhs, divisor as i64));
+        emitter.emit_u32(aarch64::msub64(rd, quotient, rhs, rd));
+    } else {
+        emitter.emit_u32(aarch64::mov_reg64(rd, quotient));
+    }
 }
 
 pub(crate) fn lower_checked_div_or_mod(

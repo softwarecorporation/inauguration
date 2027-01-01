@@ -165,7 +165,7 @@ fn try_lang_for(id: ParserId) -> Option<Language> {
 
 pub fn parse_polyglot_file(id: ParserId, path: &Path) -> Result<UnifiedModule, String> {
     match id {
-        ParserId::In | ParserId::Icore => Err(format!(
+        ParserId::In | ParserId::Inx | ParserId::Icore => Err(format!(
             "internal: `{}` must use the dedicated front, not tree_front",
             id.as_str()
         )),
@@ -635,6 +635,115 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
+fn clojure_body<'a>(name: &str, source: &'a str) -> Option<&'a str> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    Some(args.strip_prefix("[]")?.strip_suffix(')')?.trim())
+}
+
+fn clojure_return_value(value: &str) -> Option<i64> {
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
+fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
+    let source = source.trim();
+    let value = match id {
+        ParserId::D => {
+            let (header, body) = source.split_once('{')?;
+            let function = header.trim_end().strip_prefix("int ")?.strip_suffix("()")?;
+            if function.trim() != name {
+                return None;
+            }
+            let body = body.strip_suffix('}')?;
+            i64::from(d_return_value(body)?)
+        }
+        ParserId::Clojure => clojure_return_value(clojure_body(name, source)?)?,
+        _ => return None,
+    };
+    Some(Expr::IntLit(value))
+}
+
+fn empty_definition(name: String) -> Decl {
+    Decl::Function {
+        name,
+        params: vec![],
+        ret: Typ::Void,
+        body: vec![Stmt::Return(None)],
+        type_params: vec![],
+    }
+}
+
 fn textual_fn(name: String, body_src: &str) -> Decl {
     let body = simple_bounded_body(body_src, "=")
         .or_else(|| simple_bounded_body(body_src, "<-"))
@@ -655,7 +764,133 @@ fn slice_lines(lines: &[&str], start: usize, end: usize) -> String {
         .join("\n")
 }
 
+// A line is not a declaration boundary: strings and nested definitions can
+// span lines, and two top-level forms can share one line.
+fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
+    let d = id == ParserId::D;
+    let mut chars = src.char_indices().peekable();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    let mut decls = Vec::new();
+    while let Some((at, ch)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        if (d && ch == '/' && next == Some('/')) || (!d && ch == ';') {
+            for (end, c) in chars.by_ref() {
+                if matches!(c, '\n' | '\r') {
+                    if stack.is_empty() {
+                        start = end + 1;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if d && ch == '/'
+            && let Some(mark @ ('*' | '+')) = next
+        {
+            chars.next();
+            let mut depth = 1;
+            while depth != 0 {
+                let (_, c) = chars.next().ok_or("unterminated D comment")?;
+                if c == mark && chars.next_if(|&(_, c)| c == '/').is_some() {
+                    depth -= 1;
+                } else if mark == '+' && c == '/' && chars.next_if(|&(_, c)| c == '+').is_some() {
+                    depth += 1;
+                }
+            }
+            if stack.is_empty() {
+                start = chars.peek().map_or(src.len(), |&(i, _)| i);
+            }
+            continue;
+        }
+        if ch == '"' || (d && matches!(ch, '\'' | '`')) {
+            let raw = d && (ch == '`' || src[..at].ends_with('r'));
+            loop {
+                let (end, c) = chars.next().ok_or("unterminated quoted text")?;
+                if c == ch {
+                    if !d && stack.is_empty() {
+                        start = end + 1;
+                    }
+                    break;
+                }
+                if !raw && c == '\\' {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        if !d && ch == '\\' {
+            chars.next(); // Clojure character literals such as \)
+            continue;
+        }
+        match ch {
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            ';' if d && stack.is_empty() => start = at + 1,
+            ')' | ']' | '}' => {
+                if stack.pop() != Some(ch) {
+                    return Err("unbalanced definition".into());
+                }
+                if !stack.is_empty() || (d && ch != '}') {
+                    continue;
+                }
+                let form = src[start..=at].trim();
+                start = at + 1;
+                let name = if d {
+                    form.split_once('{')
+                        .and_then(|(header, _)| header.split_once('('))
+                        .and_then(|(prefix, _)| prefix.split_whitespace().nth(1))
+                } else {
+                    form.strip_prefix("(defn ")
+                        .or_else(|| form.strip_prefix("(defn- "))
+                        .and_then(|header| header.split_whitespace().next())
+                };
+                let Some(name) = name else { continue };
+                let name = normalize_entry(name);
+                let decl = match textual_integer_return(id, &name, form) {
+                    Some(value) => Decl::Function {
+                        name,
+                        params: vec![],
+                        ret: Typ::Int,
+                        body: vec![Stmt::Return(Some(value))],
+                        type_params: vec![],
+                    },
+                    None if d
+                        && form.split_once('{').is_some_and(|(header, body)| {
+                            header.split_whitespace().next() == Some("void") && body.trim() == "}"
+                        }) =>
+                    {
+                        empty_definition(name)
+                    }
+                    None if !d && matches!(clojure_body(&name, form), Some("" | "nil")) => {
+                        empty_definition(name)
+                    }
+                    None => textual_fn(name, ""),
+                };
+                decls.push(decl);
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err("unterminated definition".into());
+    }
+    // Clojure rebinds a var on each defn. Preserve source order among survivors.
+    if !d {
+        decls.reverse();
+    }
+    let mut decls = dedup_fns(decls);
+    if !d {
+        decls.reverse();
+    }
+    Ok(UnifiedModule::new(decls))
+}
+
 pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
+    if matches!(id, ParserId::D | ParserId::Clojure) {
+        return textual_definitions(id, src);
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut headers: Vec<(String, usize)> = Vec::new();
 
@@ -734,46 +969,45 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
                 }
             }
         }
-        ParserId::D => {
-            for (i, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if (trimmed.contains('(') && trimmed.ends_with('{'))
-                    || trimmed.starts_with("void ")
-                    || trimmed.starts_with("int ")
-                {
-                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        let name_part = parts[1].split('(').next().unwrap_or(parts[1]);
-                        let name = normalize_entry(name_part.trim());
-                        if !name.is_empty() && !name.contains('=') {
-                            headers.push((name, i));
-                        }
-                    }
-                }
-            }
-        }
-        ParserId::Clojure => {
-            for (i, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("(defn ")
-                    .or_else(|| trimmed.strip_prefix("(defn- "))
-                {
-                    let name =
-                        normalize_entry(rest.split_whitespace().next().unwrap_or(rest).trim());
-                    if !name.is_empty() {
-                        headers.push((name, i));
-                    }
-                }
-            }
-        }
         _ => {}
     }
 
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
+        let body = slice_lines(&lines, *start, end);
+        let header = lines.get(*start).copied().unwrap_or_default().trim();
+        let empty = match id {
+            ParserId::Odin | ParserId::Hare => {
+                let form = lines[*start..end].join("\n");
+                form.split_once('{').is_some_and(|(signature, rest)| {
+                    let Some((_, result)) = signature.rsplit_once(')') else {
+                        return false;
+                    };
+                    matches!(result.trim(), "" | "void =") && matches!(rest.trim(), "}" | "};")
+                })
+            }
+            ParserId::VbNet => {
+                header.to_lowercase().starts_with("sub ")
+                    && body.trim().eq_ignore_ascii_case("end sub")
+            }
+            ParserId::Fortran => {
+                let lower = header.to_lowercase();
+                let kind = lower.split_whitespace().next().unwrap_or_default();
+                let end = body.trim().to_lowercase();
+                matches!(kind, "subroutine" | "program")
+                    && (end == "end"
+                        || end == format!("end {kind}")
+                        || end == format!("end {kind} {}", name.to_lowercase()))
+            }
+            ParserId::Cobol => body.trim().eq_ignore_ascii_case("procedure division."),
+            _ => false,
+        };
+        decls.push(if empty {
+            empty_definition(name.clone())
+        } else {
+            textual_fn(name.clone(), &body)
+        });
     }
 
     if decls.is_empty() {
@@ -850,7 +1084,7 @@ fn dedup_fns(decls: Vec<Decl>) -> Vec<Decl> {
     out
 }
 
-pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'a>) -> &'a str {
+pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'_>) -> &'a str {
     n.utf8_text(src).unwrap_or("")
 }
 
@@ -1005,6 +1239,13 @@ pub(super) fn ast_stmt(
     locals: &mut HashSet<String>,
 ) -> Option<Stmt> {
     let stmt = ast_body_node(stmt, shape).unwrap_or(stmt);
+    #[cfg(feature = "parse-extended")]
+    if matches!(stmt.kind(), "class_declaration" | "function_declaration")
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        // Kotlin hoists these declarations. Their names are not expressions.
+        return None;
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }
@@ -1019,6 +1260,22 @@ pub(super) fn ast_stmt(
         );
     }
     if kind_in(stmt, shape.assignment_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "assignment"
+            && let Some(op) = stmt.child_by_field_name("operator")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+        {
+            if op.kind() == "=" {
+                return Some(
+                    ast_assignment(src, stmt, shape, locals)
+                        .unwrap_or_else(|| refused_stmt("Kotlin assignment target or value")),
+                );
+            }
+            return Some(
+                super::kotlin::compound_assignment(src, stmt, op)
+                    .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
+            );
+        }
         return ast_assignment(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.if_kinds) {
@@ -1269,6 +1526,16 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .unwrap_or(decl);
     let name_node = var
         .child_by_field_name("name")
+        .or_else(|| {
+            // Kotlin nests the binding in variable_declaration; a direct
+            // identifier in `val c = b` is the initializer, not the name.
+            if var.kind() == "property_declaration"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*var.language())
+            {
+                return first_named(first_named(var, "variable_declaration")?, "identifier");
+            }
+            None
+        })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
     let value = var
@@ -1346,6 +1613,13 @@ fn ast_decl_type(
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
         if let Some(t) = hits.into_iter().find(|t| *t != name_node && *t != value) {
+            #[cfg(feature = "parse-extended")]
+            if matches!(node_txt(src, t), "Byte" | "Short" | "Long")
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*decl.language())
+            {
+                // Kotlin has already checked the source type at every use.
+                return Some(Typ::Int);
+            }
             return Some(Typ::Named(node_txt(src, t).trim().to_string()));
         }
     }
@@ -1519,6 +1793,22 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
                 .iter()
                 .find_map(|k| first_named(stmt, k).and_then(|n| ast_expr(src, n, shape)))
         })?;
+    #[cfg(feature = "parse-extended")]
+    if stmt.kind() == "if_expression"
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        let (then_node, else_node) = super::kotlin::if_branches(stmt);
+        let lower = |branch: Option<Node<'_>>| {
+            branch
+                .map(|n| ast_stmt_or_body(src, n, shape, &mut locals.clone()))
+                .unwrap_or_default()
+        };
+        return Some(Stmt::If {
+            cond,
+            then_body: lower(then_node),
+            else_body: lower(else_node),
+        });
+    }
     let mut then_locals = locals.clone();
     let then_body = stmt
         .child_by_field_name("consequence")
@@ -1709,6 +1999,12 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         return ast_new_expr(src, expr, shape);
     }
     if matches!(expr.kind(), "identifier" | "simple_identifier") {
+        #[cfg(feature = "parse-extended")]
+        if matches!(node_txt(src, expr), "true" | "false")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+        {
+            return Some(Expr::BoolLit(node_txt(src, expr) == "true"));
+        }
         return Some(Expr::Ident(node_txt(src, expr).trim().to_string()));
     }
     // ponytail: Zig expression wrapper - unwrap to first child
@@ -2040,6 +2336,10 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             .and_then(|n| ast_expr(src, n, shape))?
     } else {
         call.child_by_field_name("function")
+            .or_else(|| {
+                first_named(call, "navigation_expression")
+                    .filter(|_| try_lang_for(ParserId::Kotlin).as_ref() == Some(&*call.language()))
+            })
             .and_then(|n| ast_expr(src, n, shape))
             .or_else(|| {
                 call.child_by_field_name("callee")
@@ -2335,6 +2635,22 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn textual_empty_definitions_return_without_a_value() {
+        for (id, source) in [
+            (ParserId::D, "void main() {}"),
+            (ParserId::Clojure, "(defn main [] nil)"),
+            (ParserId::Odin, "main :: proc() {}"),
+            (ParserId::Hare, "export fn main() void = {\n};"),
+            (ParserId::VbNet, "Sub main()\nEnd Sub"),
+            (ParserId::Fortran, "program main\nend program main"),
+            (ParserId::Cobol, "PROGRAM-ID. MAIN.\nPROCEDURE DIVISION."),
+        ] {
+            let module = parse_textual_polyglot_module(id, source).unwrap();
+            assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
+        }
+    }
+
+    #[test]
     fn actual_empty_definition_bodies_are_not_external_declarations() {
         for (id, source) in [
             (ParserId::Go, "package main\nfunc main() {}"),
@@ -2397,16 +2713,24 @@ mod tests {
             let module = dispatch(id, Path::new("empty"), source).expect("definition");
             assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
         }
-        for (id, source) in [
-            (ParserId::Dart, "external int main();"),
-            (
-                ParserId::Kotlin,
-                "abstract class Main { abstract fun main(): Int }",
-            ),
-        ] {
-            let module = dispatch(id, Path::new("external"), source).expect("declaration");
-            assert!(main_body(&module).is_empty(), "{id:?}");
-        }
+        let module = dispatch(
+            ParserId::Dart,
+            Path::new("external"),
+            "external int main();",
+        )
+        .expect("declaration");
+        assert!(main_body(&module).is_empty(), "Dart");
+        let module = dispatch(
+            ParserId::Kotlin,
+            Path::new("external"),
+            "abstract class Main { abstract fun main(): Int }",
+        )
+        .expect("declaration");
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Class { name, methods, .. }]
+            if name == "Main" && matches!(methods.as_slice(), [Decl::Function {name, body, ..}]
+                if name.ends_with("_main") && body.is_empty()))
+        );
         for (id, source) in [
             (ParserId::Kotlin, "fun main() = 42"),
             (ParserId::Scala, "def main(): Int = 42"),
@@ -2868,18 +3192,12 @@ class X {
     }
 
     #[test]
-    fn extract_zig_empty_main_body_stays_empty() {
-        let src = "pub fn main() void {}\n";
+    fn extract_zig_empty_definition_is_not_an_extern() {
+        let src = "extern fn external() void;\npub fn main() void {}\n";
         let m = parse_lang(try_lang_for(ParserId::Zig).unwrap(), src, extract_zig).expect("ok");
-        match m
-            .decls
-            .iter()
-            .find(|d| matches!(d, Decl::Function { name, .. } if name == "main"))
-            .expect("main")
-        {
-            Decl::Function { body, .. } => assert!(body.is_empty(), "{body:?}"),
-            _ => panic!("expected function"),
-        }
+        assert_eq!(main_body(&m), &[Stmt::Return(None)]);
+        assert!(m.decls.iter().any(|decl| matches!(decl,
+            Decl::Function { name, body, .. } if name == "external" && body.is_empty())));
     }
 
     #[test]

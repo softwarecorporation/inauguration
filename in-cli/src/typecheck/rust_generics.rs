@@ -1,8 +1,56 @@
 //! Instantiate source type arguments before source integer kinds are erased.
 use crate::core_ir::{
-    Decl, Expr, Typ, UnifiedModule, rust_generics, type_proofs::ResolutionFailure,
+    Decl, Expr, Typ, UnifiedModule, rust_generics, rust_references, type_proofs::ResolutionFailure,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Bind a generic dot call before specialization. Project an ordinary
+/// inherent result for chained calls, without bypassing later dispatch.
+pub(super) fn bind_method(
+    expr: &mut Expr,
+    arguments: &mut [Option<Typ>],
+    facts: &super::Facts,
+) -> Option<Typ> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let target = match callee.as_mut() {
+        Expr::Unary { op, expr } if rust_generics::decode_arguments(op).is_some() => expr.as_mut(),
+        other => other,
+    };
+    let Expr::Ident(name) = target else {
+        return None;
+    };
+    let method = crate::core_ir::receiver_name(name)?;
+    let receiver = arguments.first_mut()?.as_mut()?;
+    let owner = rust_references::receiver_identity(receiver)?;
+    let owner = rust_references::receiver_nominal_identity(&owner)?;
+    let candidate = format!("{owner}::{method}");
+    let (params, result) = facts.function_signature(&candidate)?;
+    if facts.value_receiver_index(&candidate) != Some(0) || params.len() != args.len() {
+        return None;
+    }
+    let declared = &params[0].1;
+    let borrow = !rust_references::same_source_type(declared, receiver);
+    if borrow
+        && !matches!(declared, Typ::Named(ty) if rust_references::decode(ty)
+        .is_some_and(|view| !view.mutable && rust_references::same_source_type(&view.referent, receiver)))
+    {
+        return None;
+    }
+    if facts.generic_parameters.get(&candidate)?.is_empty() {
+        return Some(result.clone());
+    }
+    if borrow {
+        args[0] = Expr::Unary {
+            op: rust_references::SHARED_VALUE.into(),
+            expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+        };
+        *receiver = declared.clone();
+    }
+    *name = candidate;
+    None
+}
 
 /// Infer only complete source-owned substitutions. An absent result means the
 /// existing unresolved call remains unchanged; no runtime carrier invents a
@@ -10,26 +58,50 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(super) fn infer_call(
     expr: &Expr,
     arguments: &[Option<Typ>],
-    expected: Option<&Typ>,
+    context: super::ValueContext<'_>,
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
-    let Expr::Call { callee, .. } = expr else {
+    let Expr::Call { callee, args } = expr else {
         return None;
     };
-    if let Some(failure) = explicit_call_failure(callee, arguments, expected, facts, env) {
-        return Some(Err(failure));
-    }
-    let Expr::Ident(target) = callee.as_ref() else {
-        return None;
+    let expected = context.expected();
+    let (target, explicit) = match callee.as_ref() {
+        Expr::Ident(target) => (target, None),
+        Expr::Unary { op, expr } => {
+            let Expr::Ident(target) = expr.as_ref() else {
+                return None;
+            };
+            (target, Some(rust_generics::decode_arguments(op)?))
+        }
+        _ => return None,
     };
     if env.contains_key(target) {
         return None;
     }
-    let parameters = facts
-        .generic_parameters
-        .get(target)
-        .filter(|p| !p.is_empty())?;
+    let parameters = facts.generic_parameters.get(target)?;
+    let mut bindings = HashMap::new();
+    if let Some(types) = explicit {
+        if parameters.len() != types.len() {
+            return None;
+        }
+        // `_` leaves just this slot open. Supplied types must agree with
+        // every use, even when a different slot still needs inference.
+        for (name, typ) in parameters.iter().zip(&types) {
+            if matches!(typ, Typ::Generic(hole) if hole == "_") {
+                continue;
+            }
+            if !owned_type(typ, 0) {
+                return None;
+            }
+            bindings.insert(name.clone(), typ.clone());
+        }
+        if bindings.len() == types.len() {
+            return explicit_call(target, types, bindings, args, arguments, context, facts);
+        }
+    } else if parameters.is_empty() {
+        return None;
+    }
     let (signature, result) = facts.function_signature(target)?;
     if signature.len() != arguments.len() {
         return Some(Err(ResolutionFailure::Invalid(format!(
@@ -37,7 +109,6 @@ pub(super) fn infer_call(
         ))));
     }
     let names = parameters.iter().cloned().collect::<HashSet<_>>();
-    let mut bindings = HashMap::new();
     let mut failures = None;
     if let Some(expected) = expected {
         failures = crate::core_ir::type_proofs::prefer_failure(
@@ -45,8 +116,10 @@ pub(super) fn infer_call(
             unify_source(result, expected, &names, &mut bindings, 0).err(),
         );
     }
-    for ((_, declared), actual) in signature.iter().zip(arguments) {
+    for (((_, declared), actual), arg) in signature.iter().zip(arguments).zip(args) {
         if let Some(actual) = actual {
+            let view = shared_call_argument(declared, actual, arg, result, context);
+            let actual = view.as_ref().unwrap_or(actual);
             failures = crate::core_ir::type_proofs::prefer_failure(
                 failures,
                 crate::core_ir::type_proofs::failure_in_type(actual),
@@ -60,18 +133,6 @@ pub(super) fn infer_call(
     if let Some(failure) = failures {
         return Some(Err(failure));
     }
-    let types = parameters
-        .iter()
-        .map(|name| bindings.get(name).cloned())
-        .collect::<Option<Vec<_>>>()?;
-    // Every actual must agree with the inferred substitution. Unknown evidence
-    // cannot be silently coerced just because another argument owns a width.
-    if arguments
-        .iter()
-        .any(|typ| typ.as_ref().is_none_or(|typ| !owned_type(typ, 0)))
-    {
-        return None;
-    }
     let mut projected = Decl::Function {
         name: "#inferred-result".into(),
         params: signature.to_vec(),
@@ -84,48 +145,137 @@ pub(super) fn infer_call(
     let Decl::Function { params, ret, .. } = projected else {
         unreachable!()
     };
-    for ((_, declared), actual) in params.iter().zip(arguments) {
+    let types = parameters
+        .iter()
+        .map(|name| bindings.get(name).cloned())
+        .collect::<Option<Vec<_>>>();
+    // If the signature is already concrete, a remaining parameter occurs
+    // nowhere that could infer it. Never let inlining drop that obligation.
+    if types.is_none()
+        && (signature.first().is_some_and(|(name, _)| name == "self")
+            || (owned_type(&ret, 0) && params.iter().all(|(_, t)| owned_type(t, 0))))
+    {
+        return Some(Err(ResolutionFailure::Unsupported(format!(
+            "cannot infer type arguments for Rust call `{target}`"
+        ))));
+    }
+    let types = types?;
+    for (((_, declared), actual), arg) in params.iter().zip(arguments).zip(args) {
         if !owned_type(declared, 0) {
             return None;
         }
-        if let Some(actual) = actual {
-            if !source_argument_agrees(declared, actual) {
-                return Some(Err(source_conflict(
-                    declared,
-                    actual,
-                    "incompatible inferred Rust generic argument types".into(),
-                )));
-            }
+        // A literal can take a width from this specialization. A canonical
+        // integer carrier by itself is not evidence of an unsuffixed literal.
+        if matches!(arg, Expr::Unary { op, .. } if op == "rust-integer-literal")
+            && matches!(declared, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+        {
+            continue;
+        }
+        let actual = actual.as_ref().filter(|typ| owned_type(typ, 0))?;
+        let view = shared_call_argument(declared, actual, arg, &ret, context);
+        if !source_argument_agrees(declared, view.as_ref().unwrap_or(actual)) {
+            return Some(Err(source_conflict(
+                declared,
+                actual,
+                "incompatible inferred Rust generic argument types".into(),
+            )));
         }
     }
     Some(Ok((types, ret)))
 }
 
+// Only project a direct call argument. Nested unification and result
+// destinations must retain their exact source identity.
+fn shared_call_argument(
+    declared: &Typ,
+    actual: &Typ,
+    arg: &Expr,
+    result: &Typ,
+    context: super::ValueContext<'_>,
+) -> Option<Typ> {
+    use crate::core_ir::{rust_arrays, source_types};
+    let (Typ::Named(param), Typ::Named(source)) = (declared, actual) else {
+        return None;
+    };
+    let param = rust_references::decode(param)?;
+    let source = rust_references::decode(source)?;
+    if param.mutable || source.mutable {
+        return None;
+    }
+    // A shared String can dereference to str, never the reverse. Both
+    // already use the same string carrier, even through another shared borrow.
+    let wants_str = matches!(&param.referent, Typ::Named(name) if name == source_types::STR);
+    if wants_str || param.referent == Typ::String {
+        let mut value = source.referent;
+        while let Typ::Named(name) = &value
+            && let Some(view) = rust_references::decode(name)
+            && !view.mutable
+        {
+            value = view.referent;
+        }
+        return (value == Typ::String || value == param.referent).then(|| declared.clone());
+    }
+    // The array stays live in the caller. lower_array_call_arg passes its
+    // data and length as the slice descriptor.
+    let Typ::Array(element) = &param.referent else {
+        return None;
+    };
+    let Expr::Unary { op, expr } = arg else {
+        return None;
+    };
+    let Expr::Call { callee, args } = expr.as_ref() else {
+        return None;
+    };
+    if op != rust_references::SHARED_VALUE
+        || !matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+        || !matches!(args.as_slice(), [Expr::Ident(_)])
+    {
+        return None;
+    }
+    let scalar = |ty: &Typ| {
+        matches!(ty, Typ::Bool)
+            || matches!(ty, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() || crate::core_ir::rust_floats::is_proof(name))
+    };
+    if !scalar(result) && result != &Typ::Void {
+        let (super::ValueContext::ReadReference, Typ::Named(name)) = (context, result) else {
+            return None;
+        };
+        let returned = rust_references::decode(name)?;
+        if returned.mutable || returned.referent != **element {
+            return None;
+        }
+    }
+    let Typ::Named(array) = &source.referent else {
+        return None;
+    };
+    let fixed = rust_arrays::decode(array)?;
+    if fixed.length == 0 || !owned_type(&fixed.element, 0) || !scalar(&fixed.element) {
+        return None;
+    }
+    let view = rust_arrays::slice_type(rust_arrays::SLICE_FROM, source.referent)?;
+    if source.runtime.canonical() != view.canonical() {
+        return None;
+    }
+    rust_references::value_type(op, view)
+}
+
 // Explicit arguments remain authoritative. Check source arguments and the
 // result destination before erasure, without replacing explicit substitutions.
-fn explicit_call_failure(
-    callee: &Expr,
+fn explicit_call(
+    target: &str,
+    arguments: Vec<Typ>,
+    bindings: HashMap<String, Typ>,
+    args: &[Expr],
     actuals: &[Option<Typ>],
-    expected: Option<&Typ>,
+    context: super::ValueContext<'_>,
     facts: &super::Facts,
-    env: &HashMap<String, Typ>,
-) -> Option<ResolutionFailure> {
-    let Expr::Unary { op, expr } = callee else {
-        return None;
-    };
-    let arguments = rust_generics::decode_arguments(op)?;
-    let Expr::Ident(target) = expr.as_ref() else {
-        return None;
-    };
-    if env.contains_key(target) {
-        return None;
-    }
-    let parameters = facts.generic_parameters.get(target)?;
-    if parameters.len() != arguments.len() || arguments.iter().any(|typ| !owned_type(typ, 0)) {
-        return None;
-    }
+) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
     let (signature, result) = facts.function_signature(target)?;
-    let bindings = parameters.iter().cloned().zip(arguments).collect();
+    if signature.len() != actuals.len() {
+        return Some(Err(ResolutionFailure::Invalid(format!(
+            "generic call `{target}` has incompatible argument count"
+        ))));
+    }
     let mut projected = Decl::Function {
         name: "#explicit-call".into(),
         params: signature.to_vec(),
@@ -141,15 +291,17 @@ fn explicit_call_failure(
     let mut failure = None;
     let names = HashSet::new();
     let mut bindings = HashMap::new();
-    for ((_, declared), actual) in params.iter().zip(actuals) {
+    for (((_, declared), actual), arg) in params.iter().zip(actuals).zip(args) {
         if let Some(actual) = actual {
+            let view = shared_call_argument(declared, actual, arg, &ret, context);
+            let actual = view.as_ref().unwrap_or(actual);
             failure = crate::core_ir::type_proofs::prefer_failure(
                 failure,
                 unify_source(declared, actual, &names, &mut bindings, 0).err(),
             );
         }
     }
-    if let Some(expected) = expected.filter(|typ| owned_type(typ, 0))
+    if let Some(expected) = context.expected().filter(|typ| owned_type(typ, 0))
         && owned_type(&ret, 0)
         && !source_argument_agrees(expected, &ret)
     {
@@ -162,11 +314,14 @@ fn explicit_call_failure(
             )),
         );
     }
-    failure
+    Some(match failure {
+        Some(failure) => Err(failure),
+        None => Ok((arguments, ret)),
+    })
 }
 
-// Only authoritative source operator edges use this check. Ordinary calls keep
-// their existing inference/coercion policy, and cast operands have no destination.
+// Only proven operator, trait and callable signature types use this check.
+// Ordinary calls keep their existing inference and coercion policy.
 pub(super) fn proven_operator_result_failure(
     actual: &Typ,
     expected: Option<&Typ>,
@@ -179,7 +334,7 @@ pub(super) fn proven_operator_result_failure(
     Some(source_conflict(
         actual,
         expected,
-        "proven Rust unary operator result conflicts with its destination type".into(),
+        "Rust source type conflicts with its destination".into(),
     ))
 }
 
@@ -246,7 +401,7 @@ fn reference_coercion_uncertain(left: &Typ, right: &Typ, depth: usize) -> bool {
     }
 }
 
-fn owned_type(typ: &Typ, depth: usize) -> bool {
+pub(super) fn owned_type(typ: &Typ, depth: usize) -> bool {
     if depth >= 128 {
         return false;
     }
@@ -1036,19 +1191,15 @@ fn validate_template(
                     let Typ::Named(receiver) = obligation.receiver else {
                         return Some(constraint_failure());
                     };
-                    // The rigid audit owns scalar and symbolic callable slots,
-                    // not source aggregate descriptors or their coercions. An
-                    // unproved representation is Unsupported, not a source
-                    // type contradiction against an unrelated runtime carrier.
-                    if obligation
-                        .signature
-                        .parameters
-                        .iter()
-                        .chain(std::iter::once(&obligation.signature.result))
-                        .any(|typ| {
-                            !rust_generics::is_rigid_type(typ)
-                                && !matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
-                        })
+                    // Unit can be discarded, not passed as an argument. Check
+                    // the concrete item again after substituting symbolic slots.
+                    let owned = |typ: &Typ| {
+                        rust_generics::is_rigid_type(typ)
+                            || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+                    };
+                    if !obligation.signature.parameters.iter().all(owned)
+                        || (obligation.signature.result != Typ::Void
+                            && !owned(&obligation.signature.result))
                     {
                         return Some(ResolutionFailure::Unsupported(
                             "generic callable audit requires owned source argument and result storage"
@@ -1068,6 +1219,18 @@ fn validate_template(
     strip_template_marker(&mut rigid);
     let mut audit = UnifiedModule::new(vec![rigid]);
     let needed = requested_templates(&audit, templates);
+    // None needs padding, not a value of T. Give each opaque parameter its
+    // own fieldless shape only in the audit; concrete instances use real T.
+    for argument in &arguments {
+        let Typ::Named(name) = argument else {
+            unreachable!()
+        };
+        audit.decls.push(Decl::Struct {
+            name: name.clone(),
+            fields: vec![],
+            type_params: vec![],
+        });
+    }
     audit.decls.extend(
         needed
             .iter()
@@ -1329,6 +1492,14 @@ fn discharge_obligations(
             }
             seen = true;
             for obligation in obligations {
+                if obligation.signature.result == Typ::Void {
+                    if super::rust_callables::unit_item(&obligation.receiver)
+                        .is_none_or(|item| item.signature != obligation.signature)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
                 let mut receiver = obligation.receiver;
                 while let Typ::Named(name) = &receiver
                     && let Some(reference) = crate::core_ir::rust_references::decode(name)
@@ -1548,7 +1719,7 @@ mod implicit_argument_tests {
                 args: arguments.iter().map(|_| Expr::UnitLit).collect(),
             },
             &arguments.iter().cloned().map(Some).collect::<Vec<_>>(),
-            None,
+            super::super::ValueContext::Expression(None),
             &facts,
             &HashMap::new(),
         )
@@ -1799,6 +1970,157 @@ mod implicit_argument_tests {
             }
         }
     }
+
+    fn collected_map(module: &UnifiedModule) -> &Typ {
+        module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function { name, body, .. } if name == "prepare" => {
+                    body.iter().find_map(|stmt| match stmt {
+                        crate::core_ir::Stmt::Let(name, Some(typ), _) if name == "env" => Some(typ),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("typed map local")
+    }
+
+    #[test]
+    fn cloned_pair_map_infers_both_slots_before_checking_a_nested_generic_call() {
+        for (expected, invalid) in [
+            ("HashMap<String, Typ>", false),
+            ("HashMap<u32, Typ>", true),
+            ("HashMap<String, bool>", true),
+            ("HashSet<String>", true),
+        ] {
+            let source = format!(
+                r#"
+                mod ir {{ #[derive(Clone)] pub enum Typ {{ Number, Text }} }}
+                use crate::ir::Typ;
+                use std::collections::{{HashMap, HashSet}};
+                fn consume(map: &{expected}, mut visit: impl FnMut(&mut i64)) {{}}
+                fn prepare(params: &[(String, Typ)]) {{
+                    let mut env: HashMap<_, _> = params.iter().cloned().collect();
+                    let walk = || {{ consume(&env, |_| {{}}); }};
+                }}
+            "#
+            );
+            let mut module = source_module(&source).unwrap();
+            assert_eq!(
+                collected_map(&module),
+                &Typ::Named("HashMap<String, Typ>".into())
+            );
+            let checker = super::super::TypeChecker::new();
+            checker.resolve_typed_operators(
+                &mut module,
+                super::super::ResolvePolicy::RustGenericArguments,
+                None,
+                None,
+            );
+            let result = crate::owned_compile::reject_invalid_type_proofs(&module);
+            assert_eq!(
+                result.is_err(),
+                invalid,
+                "source contradictions must remain invalid: {source}: {result:?}"
+            );
+            assert!(
+                crate::core_ir_verifier::check_entry_contracts(&module, "prepare").is_err(),
+                "even a matching source type still needs map storage: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloned_pair_map_storage_never_masks_width_contradictions() {
+        for call in ["choose", "choose::<i64>"] {
+            for (slots, other, invalid) in [
+                ("u8, u16", "42i64", false),
+                ("u16, u8", "42i64", true),
+                ("u8, u16", "42u64", true),
+            ] {
+                let source = format!(
+                    "fn choose<T>(map:&std::collections::HashMap<{slots}>,a:T,b:T){{}}fn prepare(rows:&[(u8,u16)]){{let env:std::collections::HashMap<_,_>=rows.iter().cloned().collect();{call}(&env,7i64,{other});}}"
+                );
+                let module = source_module(&source).unwrap();
+                let module =
+                    super::super::normalize_module(crate::parser_registry::ParserId::Rust, &module);
+                let proofs = super::super::TypeChecker::new().typed_proof_nodes(&module.decls);
+                assert_eq!(
+                    proofs.get("prepare").map(ResolutionFailure::is_invalid),
+                    Some(invalid),
+                    "{source}: {proofs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cloned_pair_map_requires_a_proven_owner_receiver_and_chain() {
+        let std_map = "use std::collections::HashMap;";
+        let collect = "rows.iter().cloned().collect()";
+        for (scope, pair, prior, slots, initializer) in [
+            (
+                "struct HashMap<K,V>{key:K,value:V}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;trait Other{fn cloned(self);}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;trait Other<T>{fn collect(self)->T;}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;mod ext{pub trait Other{fn collect(self);}}use ext::Other as _;",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (std_map, "u8,Missing", "", "_, _", collect),
+            (std_map, "u8,u16", "let rows=other;", "_, _", collect),
+            (std_map, "u8,u16", "let (rows,)=(other,);", "_, _", collect),
+            (std_map, "u8,u16", "", "u32, _", collect),
+            (
+                std_map,
+                "u8,u16",
+                "",
+                "_, _",
+                "other.iter().cloned().collect()",
+            ),
+            (std_map, "u8,u16", "", "_, _", "rows.iter().collect()"),
+            (
+                std_map,
+                "u8,u16",
+                "",
+                "_, _",
+                "rows.iter().cloned().collect::<Vec<_>>()",
+            ),
+        ] {
+            let source = format!(
+                "{scope}fn prepare(rows:&[({pair})],other:Unknown){{{prior}let env:HashMap<{slots}>={initializer};}}"
+            );
+            let module = source_module(&source).unwrap();
+            assert_eq!(
+                collected_map(&module),
+                &Typ::Named(format!("HashMap<{slots}>")),
+                "{source}"
+            );
+        }
+    }
+
     #[test]
     fn string_literals_preserve_borrowed_source_types_in_generic_calls() {
         for (source, invalid) in [
@@ -2113,7 +2435,7 @@ mod implicit_argument_tests {
             infer_call(
                 &expr,
                 &[Some(Typ::Bool)],
-                None,
+                super::super::ValueContext::Expression(None),
                 &facts,
                 &HashMap::from([("choose".into(), Typ::Int)])
             )

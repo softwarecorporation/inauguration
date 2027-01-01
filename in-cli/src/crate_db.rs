@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::boundary_ir::CompileArtifact;
+use crate::compiler::rust_front;
 use crate::core_ir::{Decl, UnifiedModule};
-use crate::parser_registry::{ParserId, ResolvedBuildParser};
 
 /// Lookup misses remain optional; loaded-source proof failures must reach callers.
 pub(crate) enum ArtifactResolveError {
@@ -189,22 +189,15 @@ impl CrateDb {
             ))
         })?;
 
-        // Parse via standard pipeline
-        let resolved = ResolvedBuildParser::CoreIr(ParserId::Rust);
-        let artifact = if module_path == crate_name {
-            crate::parser_registry::parse_artifact_with_resolved(resolved, &source_file)
+        let mut parsed = if module_path == crate_name {
+            rust_front::parse_rust_crate_without_metadata(
+                &source_file,
+                crate::cargo_linker::CrateRoot::Linked,
+            )
         } else {
-            crate::compiler::rust_front::parse_rust_module_artifact(&source_file)
-                .map(Some)
-                .map_err(crate::parser_registry::ParserRegistryError::Msg)
-        };
-        let mut parsed = artifact
-            .map_err(|e| {
-                ArtifactResolveError::Invalid(format!("parse error {source_file:?}: {e}"))
-            })?
-            .ok_or_else(|| {
-                ArtifactResolveError::Invalid(format!("no module from {source_file:?}"))
-            })?;
+            rust_front::parse_rust_module_artifact(&source_file)
+        }
+        .map_err(|e| ArtifactResolveError::Invalid(format!("parse error {source_file:?}: {e}")))?;
         crate::core_bindings::qualify_module_artifact(&mut parsed, module_path)
             .map_err(ArtifactResolveError::Invalid)?;
 

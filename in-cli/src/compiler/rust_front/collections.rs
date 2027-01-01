@@ -1,9 +1,146 @@
-//! Concrete owned storage for standard ordered maps.
+//! Source collection types and concrete storage for ordered maps and stored Results.
 use super::*;
 use crate::core_ir::rust_references as references;
 
 const MAP: &str = "#rust-btree-map:";
 const RESULT: &str = "#rust-stored-result:";
+
+/// Preserve the source pair before nominal lowering turns `HashMap<_, _>`
+/// into an opaque name. No call-site destination participates in this proof.
+pub(super) fn infer_cloned_pair_maps(function: &mut syn::ItemFn) -> bool {
+    use syn::ext::IdentExt;
+    use type_aliases::{Presence, attrs_presence};
+
+    if !function.sig.generics.params.is_empty()
+        || function.sig.generics.where_clause.is_some()
+        || attrs_presence(&function.attrs) != Presence::Active
+    {
+        return false;
+    }
+    let mut inferred = false;
+    for arg in &function.sig.inputs {
+        let syn::FnArg::Typed(input) = arg else {
+            continue;
+        };
+        let syn::Type::Reference(view) = input.ty.as_ref() else {
+            continue;
+        };
+        let syn::Type::Slice(slice) = view.elem.as_ref() else {
+            continue;
+        };
+        let syn::Type::Tuple(pair) = slice.elem.as_ref() else {
+            continue;
+        };
+        let syn::Pat::Ident(param) = input.pat.as_ref() else {
+            continue;
+        };
+        if view.mutability.is_some()
+            || pair.elems.len() != 2
+            || !simple_local_pattern(&input.pat)
+            || attrs_presence(&input.attrs) != Presence::Active
+        {
+            continue;
+        }
+        // Items are visible throughout their block, even after the initializer.
+        if function
+            .block
+            .stmts
+            .iter()
+            .any(|s| matches!(s, syn::Stmt::Item(_) | syn::Stmt::Macro(_)))
+        {
+            return false;
+        }
+        'locals: for stmt in &mut function.block.stmts {
+            let syn::Stmt::Local(local) = stmt else {
+                continue;
+            };
+            // Stop at a shadow or any pattern whose bindings we cannot exclude.
+            let binder = match &local.pat {
+                syn::Pat::Type(typed) => typed.pat.as_ref(),
+                pat => pat,
+            };
+            let syn::Pat::Ident(id) = binder else { break };
+            if id.subpat.is_some() || id.ident.unraw() == param.ident.unraw() {
+                break;
+            }
+            if id.by_ref.is_some() || attrs_presence(&local.attrs) != Presence::Active {
+                continue;
+            }
+            let (syn::Pat::Type(pattern), Some(init)) = (&mut local.pat, &local.init) else {
+                continue;
+            };
+            let syn::Type::Path(map) = pattern.ty.as_mut() else {
+                continue;
+            };
+            if init.diverge.is_some() || map.qself.is_some() {
+                continue;
+            }
+            let mut receiver = init.expr.as_ref();
+            for method in ["collect", "cloned", "iter"] {
+                let syn::Expr::MethodCall(call) = unparenthesized(receiver) else {
+                    continue 'locals;
+                };
+                if call.method != method
+                    || !call.args.is_empty()
+                    || call.turbofish.is_some()
+                    || !call.attrs.is_empty()
+                {
+                    continue 'locals;
+                }
+                receiver = &call.receiver;
+            }
+            if !matches!(unparenthesized(receiver), syn::Expr::Path(path)
+                if path.qself.is_none() && path.attrs.is_empty() && path.path.is_ident(&param.ident))
+            {
+                continue;
+            }
+            let mut owner = map.path.clone();
+            let Some(segment) = owner.segments.last_mut() else {
+                continue;
+            };
+            segment.arguments = syn::PathArguments::None;
+            let Some(segment) = map.path.segments.last_mut() else {
+                continue;
+            };
+            let syn::PathArguments::AngleBracketed(slots) = &mut segment.arguments else {
+                continue;
+            };
+            if segment.ident != "HashMap"
+                || slots.args.len() != 2
+                || !slots
+                    .args
+                    .iter()
+                    .all(|slot| matches!(slot, syn::GenericArgument::Type(syn::Type::Infer(_))))
+                || owner
+                    .segments
+                    .iter()
+                    .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+                || !type_aliases::standard_pair_map(&owner)
+                || !pair.elems.iter().all(|field| {
+                    match type_aliases::source_signature_type(field) {
+                        Ok(Typ::Bool) => true,
+                        Ok(Typ::Named(name)) => {
+                            name == "#rust-source-signature:std:string:String"
+                                || crate::core_ir::rust_integer_type_name(&name).is_some()
+                                || crate::core_ir::source_types::nominal_identity(&name).is_some()
+                        }
+                        _ => false,
+                    }
+                })
+            {
+                continue;
+            }
+            slots.args = pair
+                .elems
+                .iter()
+                .cloned()
+                .map(syn::GenericArgument::Type)
+                .collect();
+            inferred = true;
+        }
+    }
+    inferred
+}
 
 fn map_type(key: Typ, value: Typ) -> Typ {
     let Typ::Named(pair) = crate::core_ir::tuples::typ(&[key, value]) else {
@@ -17,7 +154,7 @@ fn pair(name: &str) -> Option<Typ> {
     (crate::core_ir::tuples::fields(pair)?.len() == 2).then(|| Typ::Named(pair.into()))
 }
 
-fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
+pub(crate) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
     let fields = crate::core_ir::tuples::fields(name.strip_prefix(RESULT)?)?;
     (fields.len() == 3 && fields[0].1 == Typ::Bool).then_some(fields)
 }
@@ -28,10 +165,8 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
     match source {
         Typ::Named(name) if name.starts_with("#rust-source-signature:") => match name.as_str() {
             "#rust-source-signature:std:string:String" => Some(Typ::String),
-            // A path is stored as its text.
-            "#rust-source-signature:std:path:PathBuf" | "#rust-source-signature:std:path:Path" => {
-                Some(Typ::String)
-            }
+            // Keep component semantics until method resolution, then store the path as text.
+            name if crate::core_ir::source_types::is_path(name) => Some(source.clone()),
             _ => crate::core_ir::source_types::nominal_identity(name)
                 .map(|identity| Typ::Named(identity.into())),
         },
@@ -44,6 +179,11 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                             "#rust-source-signature:ref" | "#rust-source-signature:ref-mut",
                             [_, value],
                         ) => {
+                            if constructor == "#rust-source-signature:ref"
+                                && matches!(value, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+                            {
+                                return Some(references::shared_str());
+                            }
                             return references::value_type(
                                 if constructor == "#rust-source-signature:ref-mut" {
                                     references::MUTABLE_VALUE
@@ -52,6 +192,14 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                                 },
                                 storage(value)?,
                             );
+                        }
+                        ("#rust-source-signature:slice", [_, item]) => {
+                            return Some(Typ::Array(Box::new(storage(item)?)));
+                        }
+                        ("#rust-source-signature:std:vec:Vec", [_, item]) => {
+                            let element =
+                                type_aliases::owned_vector_scalar((*item).clone()).ok()?;
+                            return Some(Typ::Vector(Box::new(element)));
                         }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
                             return Some(crate::core_ir::rust_options::typ(storage(value)?));

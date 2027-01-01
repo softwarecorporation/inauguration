@@ -1,5 +1,5 @@
 //! Fold bounded, pure global initializer calls before native data layout.
-use crate::core_ir::{Decl, Expr, Stmt, Typ};
+use crate::core_ir::{Decl, Expr, Stmt, Typ, rust_references};
 use crate::integer_semantics::IntegerSemantics;
 use std::collections::{HashMap, HashSet};
 
@@ -984,7 +984,10 @@ pub(crate) fn fold_static_initializers_with_semantics(
     }
     for decl in decls {
         if let Decl::Global {
-            init: Some(init), ..
+            typ,
+            init: Some(init),
+            constant_value,
+            ..
         } = decl
         {
             let mut eval = Eval {
@@ -998,7 +1001,19 @@ pub(crate) fn fold_static_initializers_with_semantics(
                 semantics,
             };
             if let Some(value) = eval.expr(init, &mut HashMap::new()) {
-                **init = value;
+                // Evaluation uses the raw text carrier. Named constants are copied
+                // into expressions that still need the source borrow for type checks.
+                **init = if *constant_value
+                    && matches!(value, Expr::StringLit(_))
+                    && *typ == rust_references::shared_str()
+                {
+                    Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(value),
+                    }
+                } else {
+                    value
+                };
             }
         }
     }

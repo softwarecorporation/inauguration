@@ -7,7 +7,7 @@ cd "$ROOT"
 echo "target-matrix check: native host target contract"
 (
   cd in-cli
-  cargo test -q native_emit::lower::host_supports_native_subset -- --nocapture
+  cargo test -q native_emit::lower::lower_tests::compile_native_host_gate -- --nocapture
   cargo test -q target::tests::registry_lists_rust_style_compiler_targets
 )
 python3 - <<'PY'
@@ -174,19 +174,68 @@ env in compile \
 python3 - "$tmpdir/x86-exe" "$tmpdir/x86-exe.json" <<'PY'
 from pathlib import Path
 import json
+import platform
+import shutil
+import struct
+import subprocess
 import sys
 data = Path(sys.argv[1]).read_bytes()
 report = json.loads(Path(sys.argv[2]).read_text())
 if data[:4] != b"\x7fELF":
     raise SystemExit("x86_64 executable missing ELF magic")
+if data[4:6] != b"\x02\x01":
+    raise SystemExit("x86_64 executable is not little-endian ELF64")
 if int.from_bytes(data[16:18], "little") != 2:
     raise SystemExit("x86_64 executable is not ET_EXEC")
 if int.from_bytes(data[18:20], "little") != 62:
     raise SystemExit("x86_64 executable is not EM_X86_64")
-if bytes([0x48, 0xC7, 0xC0, 0x3C, 0, 0, 0, 0x48, 0xC7, 0xC7, 0x2A, 0, 0, 0, 0x0F, 0x05]) not in data:
-    raise SystemExit("x86_64 executable missing syscall exit stub")
 if report.get("reason_code") != "native-x86_64-linux-exit-subset":
     raise SystemExit("x86_64 executable report has wrong reason_code")
+if report.get("entry") != "answer" or report.get("eval_exit_code") != 42:
+    raise SystemExit("x86_64 executable report expected answer to exit 42")
+
+native = sys.platform == "linux" and platform.machine() == "x86_64"
+qemu = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
+if native or qemu:
+    command = [sys.argv[1]] if native else [qemu, sys.argv[1]]
+    status = subprocess.run(command, timeout=10).returncode
+    if status != 42:
+        raise SystemExit(f"x86_64 executable exited {status}, expected 42")
+else:
+    # Without a Linux runner, follow e_entry and the signed CALL displacement.
+    # Unreachable bytes elsewhere in the file cannot prove the exit status.
+    entry, phoff = struct.unpack_from("<QQ", data, 24)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    if stride != 56 or phoff + stride * count > len(data):
+        raise SystemExit("x86_64 executable has invalid program headers")
+
+    def mapped(address, size, flags):
+        for i in range(count):
+            kind, mode, offset, base, _, filesz, memsz = struct.unpack_from(
+                "<IIQQQQQ", data, phoff + i * stride)
+            if kind != 1 or mode & flags != flags:  # PT_LOAD with required permissions
+                continue
+            if filesz > memsz or offset + filesz > len(data):
+                raise SystemExit("x86_64 executable has invalid load segment")
+            if base <= address and address + size <= base + filesz:
+                start = offset + address - base
+                return data[start:start + size]
+        raise SystemExit(f"x86_64 executable missing load segment for {address:#x}")
+
+    # movabs r15,error_slot; call answer; mov rdi,rax; on error use 1; sys_exit
+    exit_path = bytes.fromhex("4889c7 49833f00 7405 bf01000000 b83c000000 0f05")
+    startup = mapped(entry, 15 + len(exit_path), 5)
+    if startup[:2] != b"\x49\xbf" or startup[10] != 0xe8:
+        raise SystemExit("x86_64 entry does not initialize error storage and call answer")
+    slot, displacement = struct.unpack_from("<Qxi", startup, 2)
+    if mapped(slot, 8, 6) != bytes(8):
+        raise SystemExit("x86_64 error flag is not initially clear")
+    if startup[15:] != exit_path:
+        raise SystemExit("x86_64 entry does not exit with the return value")
+    # This fixture's only operation between frame setup and teardown is movabs rax,42.
+    answer = bytes.fromhex("55 488d2c24 4881ec20000000 48b8 2a00000000000000 488d6500 5d c3")
+    if mapped(entry + 15 + displacement, len(answer), 5) != answer:
+        raise SystemExit("x86_64 entry does not call a body returning 42")
 PY
 env in compile \
   --path "$tmpdir/object.in" \

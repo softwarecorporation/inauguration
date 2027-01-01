@@ -5,6 +5,116 @@ const TYPE_PREFIX: &str = "#rust-fixed-array:";
 const VALUE_PREFIX: &str = "#rust-fixed-array-value:";
 pub(crate) const PENDING_REPEAT: &str = "#rust-pending-array-repeat";
 
+pub(crate) const SLICE: &str = "#rust-slice";
+pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
+pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
+pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
+pub(crate) const TO_VEC: &str = "#rust-slice-to-vec";
+pub(crate) const TRIM: &str = "#rust-str-trim";
+pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
+pub(crate) const COPY_BYTE_STRING: &str = "#rust-copy-byte-string";
+pub(crate) const EXTEND_LE_BYTES: &str = "#rust-extend-le-bytes";
+pub(crate) const EXTEND_SLICE: &str = "#rust-extend-slice";
+pub(crate) const EXTEND_UTF8: &str = "#rust-extend-utf8";
+pub(crate) const PATCH_BYTES: &str = "#rust-patch-bytes";
+
+pub(crate) fn is_byte_copy(name: &str) -> bool {
+    matches!(
+        name,
+        COPY_LE_BYTES
+            | COPY_BYTE_STRING
+            | EXTEND_LE_BYTES
+            | EXTEND_SLICE
+            | EXTEND_UTF8
+            | PATCH_BYTES
+    )
+}
+
+/// Unicode White_Space in scan order, grouped by UTF-8 width. Keep the
+/// exhaustive check against Rust's Unicode version out of compiler startup.
+const WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+pub(crate) fn whitespace_words(backwards: bool) -> &'static [Vec<i64>; 4] {
+    static WORDS: std::sync::LazyLock<[[Vec<i64>; 4]; 2]> = std::sync::LazyLock::new(|| {
+        let mut words: [[Vec<i64>; 4]; 2] = Default::default();
+        for ch in WHITESPACE.chars() {
+            let mut bytes = [0; 4];
+            let bytes = ch.encode_utf8(&mut bytes).as_bytes();
+            let pack = |word, byte: &u8| (word << 8) | i64::from(*byte);
+            words[0][bytes.len() - 1].push(bytes.iter().fold(0, pack));
+            words[1][bytes.len() - 1].push(bytes.iter().rev().fold(0, pack));
+        }
+        words
+    });
+    &WORDS[usize::from(backwards)]
+}
+
+pub(crate) fn slice_arity(name: &str) -> Option<usize> {
+    match name {
+        SLICE | SLICE_INCLUSIVE => Some(3),
+        SLICE_FROM => Some(2),
+        TO_VEC | TRIM => Some(1),
+        _ => None,
+    }
+}
+
+pub(crate) fn scalar(typ: &Typ) -> bool {
+    matches!(typ, Typ::Int | Typ::Float | Typ::Bool)
+        || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some() || super::rust_floats::is_proof(name))
+}
+
+/// Auto-deref the receiver, not the element: indexing &[&str] yields &str.
+pub(crate) fn indexed_element(mut base: Typ) -> Option<Typ> {
+    while let Typ::Named(name) = &base {
+        let Some(reference) = super::rust_references::decode(name) else {
+            return decode(name).map(|array| array.element);
+        };
+        base = reference.referent;
+    }
+    match base {
+        Typ::Array(item) | Typ::Vector(item) => Some(*item),
+        _ => None,
+    }
+}
+
+/// The owned sequence ABI addresses scalar elements in word slots. Keep
+/// their source identities until reference and integer proofs have run.
+pub(crate) fn slice_type(op: &str, mut base: Typ) -> Option<Typ> {
+    while let Typ::Named(name) = &base {
+        if name == super::source_types::STR {
+            return (op != TO_VEC).then_some(Typ::String);
+        }
+        if let Some(reference) = super::rust_references::decode(name) {
+            base = reference.referent;
+        } else {
+            base = Typ::Array(Box::new(decode(name)?.element));
+        }
+    }
+    if op == TRIM {
+        return (base == Typ::String).then_some(Typ::String);
+    }
+    if op == TO_VEC {
+        let (Typ::Array(elem) | Typ::Vector(elem)) = base else {
+            return None;
+        };
+        // A reference or nominal value may share a scalar ABI without sharing
+        // its Clone implementation. Check the source type before erasure.
+        return (scalar(&elem) || *elem == Typ::String).then_some(Typ::Vector(elem));
+    }
+    match base {
+        Typ::String => Some(Typ::String),
+        Typ::Array(elem) | Typ::Vector(elem)
+            if matches!(
+                elem.canonical(),
+                Typ::Int | Typ::Float | Typ::Bool | Typ::String
+            ) =>
+        {
+            Some(Typ::Array(elem))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FixedArray {
     pub element: Typ,
@@ -46,6 +156,15 @@ pub(crate) fn has_metadata(module: &super::UnifiedModule) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_trim_whitespace_matches_rust_unicode_tables() {
+        assert!(
+            WHITESPACE
+                .chars()
+                .eq(('\0'..=char::MAX).filter(|c| c.is_whitespace()))
+        );
+    }
 
     #[test]
     fn fixed_array_facts_preserve_exact_element_identity_and_length() {

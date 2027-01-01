@@ -5,6 +5,17 @@ use inauguration::parser_registry::{self, ParserCli};
 use std::path::Path;
 use std::process;
 
+fn explicit_eval_parser(parser: Option<&str>) -> Result<Option<parser_registry::ParserId>> {
+    parser
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|value| {
+            parser_registry::parser_id_from_cli_token(value)
+                .ok_or_else(|| InError::Message(format!("unknown eval parser `{value}`")))
+        })
+        .transpose()
+}
+
 pub(crate) fn cmd_eval_dispatch(
     cwd: &Path,
     code: &str,
@@ -28,59 +39,30 @@ pub(crate) fn cmd_eval_source_or_path(
     verbose: bool,
     debug: bool,
 ) -> Result<()> {
-    let code = match source {
-        Some(ref s) => {
-            let resolved = resolve_invocation_path(invocation_cwd, s);
-            if resolved.is_dir() {
-                let cargo_toml = resolved.join("Cargo.toml");
-                if cargo_toml.exists() {
-                    let contents = std::fs::read_to_string(&cargo_toml)
-                        .map_err(|e| InError::Message(format!("read Cargo.toml: {e}")))?;
-                    let bin_path = extract_cargo_bin_path(&contents, &resolved)?;
-                    let module_id = bin_path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let bin_str = bin_path.to_string_lossy().to_string();
-                    return cmd_execute(
-                        invocation_cwd,
-                        &bin_str,
-                        &module_id,
-                        verbose,
-                        debug,
-                        false,
-                    );
-                }
-            }
-            if resolved.exists() {
-                let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if ext == "in"
-                    || ext == "rs"
-                    || ext == "zig"
-                    || ext == "blood"
-                    || ext == "go"
-                    || ext == "v"
-                    || ext == "swift"
-                {
-                    let module_id = resolved
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    return cmd_execute(invocation_cwd, s, &module_id, verbose, debug, false);
-                }
-                std::fs::read_to_string(&resolved)
-                    .map_err(|e| InError::Message(format!("read {}: {e}", resolved.display())))?
-            } else {
-                s.clone()
-            }
-        }
-        None => {
-            return Err(InError::Message("eval requires code or file path".into()));
-        }
+    let source =
+        source.ok_or_else(|| InError::Message("eval requires code or file path".into()))?;
+    let path = resolve_invocation_path(invocation_cwd, &source);
+    if !path.exists() {
+        return cmd_eval_dispatch(invocation_cwd, &source, parser.as_deref(), verbose, debug);
+    }
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let file = if path.is_dir() && path.join("Cargo.toml").exists() {
+        let contents = std::fs::read_to_string(path.join("Cargo.toml"))
+            .map_err(|e| InError::Message(format!("read Cargo.toml: {e}")))?;
+        extract_cargo_bin_path(&contents, &path)?
+    } else if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "in" | "inx" | "rs" | "zig" | "blood" | "go" | "v" | "swift"
+    ) {
+        path
+    } else {
+        let code = std::fs::read_to_string(&path)
+            .map_err(|e| InError::Message(format!("read {}: {e}", path.display())))?;
+        return cmd_eval_dispatch(invocation_cwd, &code, parser.as_deref(), verbose, debug);
     };
-    cmd_eval_dispatch(invocation_cwd, &code, parser.as_deref(), verbose, debug)
+    let module_id = file.file_stem().unwrap_or_default().to_string_lossy();
+    let parser = explicit_eval_parser(parser.as_deref())?.map_or(ParserCli::Auto, ParserCli::Force);
+    cmd_execute(&file, &module_id, parser, verbose, debug, false)
 }
 
 pub(crate) fn cmd_eval(
@@ -95,6 +77,9 @@ pub(crate) fn cmd_eval(
     }
 
     let parser_id = parse_eval_parser(parser, code)?;
+    if parser_id == parser_registry::ParserId::Inx {
+        return Err(InError::Message("mixed syntax requires a .inx file".into()));
+    }
 
     #[cfg(unix)]
     if inauguration::daemon_client::daemon_is_running() {
@@ -125,7 +110,13 @@ pub(crate) fn cmd_eval(
     for plan in eval_plans(parser_id, code) {
         std::fs::write(&path, &plan.wrapped)
             .map_err(|e| InError::Message(format!("write eval temp: {e}")))?;
-        match compile_and_run_jit_report(&source_path, &module_id, ParserCli::Auto, debug, false) {
+        match compile_and_run_jit_report(
+            &source_path,
+            &module_id,
+            ParserCli::Force(parser_id),
+            debug,
+            false,
+        ) {
             Ok((report, run)) => {
                 if !report.execution_started {
                     last_err = Some(InError::Message(
@@ -593,12 +584,7 @@ pub(crate) fn parse_eval_parser(
     parser: Option<&str>,
     code: &str,
 ) -> Result<parser_registry::ParserId> {
-    match parser.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(value) if value.eq_ignore_ascii_case("auto") => Ok(infer_eval_parser(code)),
-        Some(value) => parser_registry::parser_id_from_cli_token(value)
-            .ok_or_else(|| InError::Message(format!("unknown eval parser `{value}`"))),
-        None => Ok(infer_eval_parser(code)),
-    }
+    Ok(explicit_eval_parser(parser)?.unwrap_or_else(|| infer_eval_parser(code)))
 }
 
 pub(crate) fn eval_return_type(parser_id: parser_registry::ParserId, ret: &str) -> String {

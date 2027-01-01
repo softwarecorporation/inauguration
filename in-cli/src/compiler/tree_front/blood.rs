@@ -86,7 +86,7 @@ impl Function<'_> {
                 let ty = match op {
                     "==" | "!=" if a == b => Typ::Bool,
                     "<" | "<=" | ">" | ">=" if a == Typ::Int && a == b => Typ::Bool,
-                    "+" | "-" | "*" if a == Typ::Int && a == b => Typ::Int,
+                    "+" | "-" | "*" | "&" | "|" | "^" if a == Typ::Int && a == b => Typ::Int,
                     _ => return Err(error(n, "unsupported binary operation or operand types")),
                 };
                 Ok((

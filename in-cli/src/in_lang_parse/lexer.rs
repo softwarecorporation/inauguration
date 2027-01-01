@@ -1,4 +1,5 @@
 use super::util::*;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HUMAN_IN_DEBUG: AtomicBool = AtomicBool::new(false);
@@ -53,13 +54,22 @@ pub(crate) fn normalize_human_stmt(line: &str) -> String {
     }) {
         return trimmed.to_string();
     }
+    // Only an operator immediately after the target rules out a shorthand call.
+    if let Some((_, rest)) = trimmed.split_once(' ')
+        && (rest.trim_start().starts_with('=')
+            || super::stmt::COMPOUND_ASSIGN_OPS
+                .iter()
+                .any(|op| rest.trim_start().starts_with(op)))
+    {
+        return trimmed.to_string();
+    }
     if let Some(call) = human_call_stmt(trimmed) {
         return call;
     }
     if trimmed.contains('(') || trimmed.contains('=') {
         return trimmed.to_string();
     }
-    if is_ident_name(trimmed) {
+    if is_ident_name(trimmed) && !matches!(trimmed, "break" | "continue") {
         return format!("{trimmed}()");
     }
     trimmed.to_string()
@@ -73,8 +83,21 @@ pub(crate) fn next_nonempty_line<'a>(lines: &'a [&'a str], start: usize) -> Opti
         .find(|line| !line.is_empty())
 }
 
-/// Transform the "human-friendly" `.in` syntax into normalised brace form.
+/// Display brace form when normalization succeeds. Parsers use the fallible
+/// form below so malformed indentation never reaches declaration parsing.
 pub fn normalize_human_in_source(source: &str) -> String {
+    normalize_with_headers(source).map_or_else(|_| source.to_owned(), |s| s.text)
+}
+
+pub(super) struct NormalizedSource {
+    pub text: String,
+    // Only these generated headers can omit types. Never retry a malformed
+    // brace declaration as human syntax, even in the same source file.
+    pub human_lines: HashSet<usize>,
+}
+
+pub(super) fn normalize_with_headers(source: &str) -> Result<NormalizedSource, String> {
+    let mut human_lines = HashSet::new();
     // If no line ends with `:`, this is brace-form source — return unchanged.
     let mut detection = SourceLineState::default();
     let has_human_fn = source.lines().any(|line| {
@@ -84,11 +107,16 @@ pub fn normalize_human_in_source(source: &str) -> String {
             && scanned.text.trim_end().ends_with(':')
     });
     if !has_human_fn {
-        return source.to_string();
+        return Ok(NormalizedSource {
+            text: source.to_string(),
+            human_lines,
+        });
     }
     let lines: Vec<&str> = source.lines().collect();
     let mut out = Vec::new();
-    let mut stack: Vec<(&str, usize)> = Vec::new();
+    // A header fixes where the block closes, its first statement fixes the
+    // indentation of its siblings. A partial dedent must not change control flow.
+    let mut stack: Vec<(&str, usize, Option<usize>)> = Vec::new();
 
     if human_in_debug() {
         eprintln!("=== NORMALIZE INPUT ({}B) ===", source.len());
@@ -97,10 +125,16 @@ pub fn normalize_human_in_source(source: &str) -> String {
     }
 
     let mut lexical = SourceLineState::default();
+    let mut brace_depth = 0usize;
     for (idx, raw_line) in lines.iter().enumerate() {
-        let scanned = lexical.scan_line(raw_line);
+        let inside_braces = brace_depth != 0;
+        let scanned = lexical.scan_line_with(raw_line, |_, ch| match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        });
         let raw_line = scanned.text;
-        if scanned.starts_in_string {
+        if scanned.starts_in_string || inside_braces {
             out.push(raw_line.to_string());
             continue;
         }
@@ -108,16 +142,29 @@ pub fn normalize_human_in_source(source: &str) -> String {
             continue;
         }
         let indent = line_indent(raw_line);
-        while let Some((_, block_indent)) = stack.last() {
+        while let Some((_, block_indent, body_indent)) = stack.last_mut() {
             if indent <= *block_indent {
+                if body_indent.is_none() {
+                    return Err(format!(
+                        ".in at line {}: expected an indented body",
+                        idx + 1
+                    ));
+                }
                 out.push("}".to_string());
                 stack.pop();
             } else {
+                let expected = *body_indent.get_or_insert(indent);
+                if indent != expected {
+                    return Err(format!(
+                        ".in at line {}: inconsistent indentation: expected {expected} spaces, got {indent}",
+                        idx + 1
+                    ));
+                }
                 break;
             }
         }
 
-        if scanned.ends_in_string {
+        if scanned.ends_in_string || (stack.is_empty() && raw_line.contains('{')) {
             out.push(raw_line.to_string());
             continue;
         }
@@ -137,33 +184,17 @@ pub fn normalize_human_in_source(source: &str) -> String {
             && !next_trimmed.starts_with("print")
             && !next_trimmed.starts_with("fn ");
 
-        if stack.last().map(|(kind, _)| *kind) == Some("struct") {
+        if matches!(stack.last(), Some(("struct", ..))) {
             if let Some((field, ty)) = line.split_once(':') {
                 out.push(format!("{} {};", trim(ty), trim(field)));
                 continue;
             }
         }
 
-        if stack.last().map(|(kind, _)| *kind) == Some("stmt") {
-            if line.ends_with(':') {
-                if line == "parallel:" {
-                    out.push("parallel {".to_string());
-                    stack.push(("stmt", indent));
-                    continue;
-                }
-                let header = strip_trailing_colon(line);
-                let fn_header = if header.starts_with("distributed ") {
-                    format!(
-                        "distributed fn {} -> void {{",
-                        trim(&header["distributed ".len()..])
-                    )
-                } else if header.contains('(') {
-                    format!("fn {header} -> void {{")
-                } else {
-                    format!("fn {header}() -> void {{")
-                };
-                out.push(fn_header);
-                stack.push(("stmt", indent));
+        if matches!(stack.last(), Some(("stmt", ..))) {
+            if let Some(header) = line.strip_suffix(':') {
+                out.push(format!("{header} {{"));
+                stack.push(("stmt", indent, None));
                 continue;
             }
             out.push(normalize_human_stmt(line));
@@ -205,44 +236,35 @@ pub fn normalize_human_in_source(source: &str) -> String {
         if line.ends_with(':') {
             if line == "parallel:" {
                 out.push("parallel {".to_string());
-                stack.push(("stmt", indent));
+                stack.push(("stmt", indent, None));
                 continue;
             }
-            if next_is_field {
+            if next_is_field && !line.contains('(') {
                 let header = strip_trailing_colon(line);
                 if header.starts_with("struct ") {
                     out.push(format!("{header} {{"));
                 } else {
                     out.push(format!("struct {header} {{"));
                 }
-                stack.push(("struct", indent));
+                stack.push(("struct", indent, None));
                 continue;
             }
             let header = strip_trailing_colon(line);
-            let fn_header = if header.starts_with("distributed ") {
-                format!(
-                    "distributed fn {} -> void {{",
-                    trim(&header["distributed ".len()..])
-                )
-            } else if header.contains('(') {
-                if header.contains("->") {
-                    if header.starts_with("fn ") {
-                        format!("{header} {{")
-                    } else {
-                        format!("fn {header} {{")
-                    }
-                } else {
-                    if header.starts_with("fn ") {
-                        format!("{header} -> void {{")
-                    } else {
-                        format!("fn {header} -> void {{")
-                    }
-                }
+            let fn_header = if let Some(signature) = header.strip_prefix("distributed ") {
+                let signature = trim(signature);
+                let params = if signature.contains('(') { "" } else { "()" };
+                format!("distributed fn {signature}{params} -> void {{")
             } else {
-                format!("fn {header}() -> void {{")
+                human_lines.insert(out.len() + 1);
+                let header = header.strip_prefix("fn ").unwrap_or(header);
+                if header.contains('(') {
+                    format!("fn {header} {{")
+                } else {
+                    format!("fn {header}() {{")
+                }
             };
             out.push(fn_header);
-            stack.push(("stmt", indent));
+            stack.push(("stmt", indent, None));
             continue;
         }
         // Single-line fn with inline body: `fn name() -> Type: body;`
@@ -250,13 +272,9 @@ pub fn normalize_human_in_source(source: &str) -> String {
             if let Some((header, body)) = split_first_colon(line) {
                 let header = trim(header);
                 let body = trim(body);
-                if header.starts_with("fn ") || header.contains('(') {
-                    let fn_header = if header.contains("->") {
-                        format!("{header} {{")
-                    } else {
-                        format!("{header} -> void {{")
-                    };
-                    out.push(fn_header);
+                if header.starts_with("fn ") && header.contains('(') {
+                    human_lines.insert(out.len() + 1);
+                    out.push(format!("{header} {{"));
                     out.push(body.to_string());
                     out.push("}".to_string());
                     continue;
@@ -266,12 +284,17 @@ pub fn normalize_human_in_source(source: &str) -> String {
         out.push(line.to_string());
     }
 
-    while !stack.is_empty() {
+    if matches!(stack.last(), Some((_, _, None))) {
+        return Err(".in: expected an indented body at end of file".into());
+    }
+    for _ in stack {
         out.push("}".to_string());
-        stack.pop();
     }
 
-    out.join("\n")
+    Ok(NormalizedSource {
+        text: out.join("\n"),
+        human_lines,
+    })
 }
 
 pub(crate) fn is_core_decl_item(text: &str) -> bool {

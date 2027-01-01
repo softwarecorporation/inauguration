@@ -244,6 +244,13 @@ fn php_params<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn php_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if !body.has_error()
+        && body
+            .named_children(&mut body.walk())
+            .all(|child| child.is_extra())
+    {
+        return vec![Stmt::Return(None)];
+    }
     let stmts = ast_body(src, body, PHPAST);
     if !stmts.is_empty() {
         return stmts;

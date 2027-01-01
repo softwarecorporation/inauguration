@@ -177,14 +177,8 @@ fn parse_canonicalize_check_flag() {
 fn execute_propagates_nonzero_jit_exit() {
     let path = std::env::temp_dir().join(format!("in-cli-nonzero-{}.in", std::process::id()));
     std::fs::write(&path, "fn main() -> Int { return 7; }\n").expect("write source");
-    let result = crate::compile::cmd_execute(
-        std::path::Path::new("."),
-        &path.to_string_lossy(),
-        "Nonzero",
-        false,
-        false,
-        false,
-    );
+    let result =
+        crate::compile::cmd_execute(&path, "Nonzero", ParserCli::Auto, false, false, false);
     let _ = std::fs::remove_file(&path);
     let error = result.expect_err("nonzero JIT result should fail execute");
     assert!(error.to_string().contains("status 7"));
@@ -194,14 +188,8 @@ fn execute_propagates_nonzero_jit_exit() {
 fn execute_refuses_compile_only_aggregate_entry() {
     let path = std::env::temp_dir().join(format!("in-cli-aggregate-{}.rs", std::process::id()));
     std::fs::write(&path, "struct Pair{x:i64}fn main()->Pair{Pair{x:42}}").unwrap();
-    let result = crate::compile::cmd_execute(
-        std::path::Path::new("."),
-        &path.to_string_lossy(),
-        "Aggregate",
-        false,
-        false,
-        false,
-    );
+    let result =
+        crate::compile::cmd_execute(&path, "Aggregate", ParserCli::Auto, false, false, false);
     std::fs::remove_file(path).unwrap();
     assert!(
         result
@@ -362,6 +350,15 @@ fn parse_bench_subcommand_defaults() {
         }
         _ => panic!("expected bench command"),
     }
+}
+
+#[test]
+fn bench_rejects_missing_default_metrics() {
+    let root = std::env::temp_dir().join(format!("in-cli-bench-{}", std::process::id()));
+    let err = bench::cmd_bench(&root, DEFAULT_BENCH_METRICS).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains(DEFAULT_BENCH_METRICS), "{message}");
+    assert!(message.contains("--metrics"), "{message}");
 }
 
 #[test]
@@ -1823,4 +1820,100 @@ fn in_test_includes_coverage_gate() {
             .iter()
             .any(|step| step.contains("check-coverage.sh"))
     );
+}
+
+#[test]
+fn eval_file_honors_explicit_parser_and_preserves_defaults() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("in-cli-eval-parser-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cargo_pkg").join("src")).unwrap();
+
+    let valid_in = dir.join("valid.in");
+    std::fs::write(&valid_in, "fn main() -> Int { return 7; }\n").unwrap();
+
+    let mixed_source =
+        "rust { fn twice(x: i64) -> i64 { x * 2 } }\nfn main() -> Int { return twice(21); }\n";
+    let mixed_inx = dir.join("mixed.inx");
+    let mixed_upper = dir.join("mixed.INX");
+    std::fs::write(&mixed_inx, mixed_source).unwrap();
+    std::fs::write(&mixed_upper, mixed_source).unwrap();
+
+    let cargo_dir = dir.join("cargo_pkg");
+    std::fs::write(
+        cargo_dir.join("Cargo.toml"),
+        "[package]\nname = \"eval-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cargo_dir.join("src").join("main.rs"),
+        "fn main() -> i64 { 7 }\n",
+    )
+    .unwrap();
+
+    let run = |target: &std::path::Path, parser: Option<&str>| {
+        crate::eval::cmd_eval_source_or_path(
+            &dir,
+            Some(target.to_string_lossy().into_owned()),
+            parser.map(str::to_owned),
+            false,
+            false,
+        )
+        .expect_err("expected nonzero program exit or parser rejection")
+        .to_string()
+    };
+
+    // Defaults and matching explicit parsers still execute.
+    assert!(run(&valid_in, None).contains("status 7"));
+    assert!(run(&valid_in, Some("in")).contains("status 7"));
+    assert!(run(&mixed_inx, None).contains("status 42"));
+    assert!(run(&mixed_inx, Some("auto")).contains("status 42"));
+    assert!(run(&mixed_inx, Some("inx")).contains("status 42"));
+    assert!(run(&mixed_upper, Some("inx")).contains("status 42"));
+
+    // Explicit parser mismatches and unknown parsers fail before execution.
+    let inx_on_in = run(&valid_in, Some("inx"));
+    assert!(
+        inx_on_in.contains("requires the .inx extension"),
+        "{inx_on_in}"
+    );
+    assert!(!inx_on_in.contains("status 7"), "{inx_on_in}");
+
+    let in_on_inx = run(&mixed_inx, Some("in"));
+    assert!(
+        in_on_inx.contains("unknown top-level syntax"),
+        "{in_on_inx}"
+    );
+    assert!(!in_on_inx.contains("status 42"), "{in_on_inx}");
+
+    let in_on_upper = run(&mixed_upper, Some("in"));
+    assert!(
+        in_on_upper.contains("unknown top-level syntax"),
+        "{in_on_upper}"
+    );
+    assert!(!in_on_upper.contains("status 42"), "{in_on_upper}");
+
+    let bogus_on_inx = run(&mixed_inx, Some("bogus"));
+    assert!(
+        bogus_on_inx.contains("unknown eval parser"),
+        "{bogus_on_inx}"
+    );
+    let bogus_on_in = run(&valid_in, Some("bogus"));
+    assert!(bogus_on_in.contains("unknown eval parser"), "{bogus_on_in}");
+
+    let inx_on_cargo = run(&cargo_dir, Some("inx"));
+    assert!(
+        inx_on_cargo.contains("requires the .inx extension"),
+        "{inx_on_cargo}"
+    );
+    let bogus_on_cargo = run(&cargo_dir, Some("bogus"));
+    assert!(
+        bogus_on_cargo.contains("unknown eval parser"),
+        "{bogus_on_cargo}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

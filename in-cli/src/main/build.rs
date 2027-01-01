@@ -600,13 +600,15 @@ mod build_source_resolution {
     }
 
     fn with_mixed_project(test: impl FnOnce(&Path)) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "in-build-source-resolution-{}-{stamp}",
-            std::process::id()
+            "in-build-source-resolution-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(

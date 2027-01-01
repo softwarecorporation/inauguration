@@ -668,15 +668,14 @@ pub(crate) fn compile_and_run_jit_report(
 }
 
 pub(crate) fn cmd_execute(
-    cwd: &Path,
-    path: &str,
+    source_path: &Path,
     module_id: &str,
+    parser: ParserCli,
     verbose: bool,
     debug: bool,
     result_channel: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let source_path = resolve_invocation_path(cwd, path);
 
     if !source_path.exists() {
         return Err(InError::Message(format!(
@@ -695,23 +694,9 @@ pub(crate) fn cmd_execute(
         ));
     }
 
-    // The hosted JIT has no crate of Rust to call. An `extern c fn` that
-    // nothing provides would run as an empty function and return garbage.
-    if inauguration::package_rust::depends_on_rust(&source_path) {
-        return Err(InError::Message(format!(
-            "this program belongs to a package that depends on crates of Rust, which only `in build` fetches, compiles and links. Run `in build --path {}`.",
-            source_path.display()
-        )));
-    }
-
-    let (report, result) = compile_and_run_jit_report(
-        &source_path,
-        module_id,
-        ParserCli::Auto,
-        debug,
-        result_channel,
-    )
-    .map_err(|failure| failure.error)?;
+    let (report, result) =
+        compile_and_run_jit_report(source_path, module_id, parser, debug, result_channel)
+            .map_err(|failure| failure.error)?;
 
     if !report.execution_started {
         return Err(InError::Message(

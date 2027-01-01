@@ -128,7 +128,7 @@ pub(super) fn obligations(
                     let prelude = path.is_ident("FnMut")
                         && type_aliases::current().is_some_and(|frame| frame.implicit_prelude())
                         && type_aliases::source_type_owned(&path).ok() == Some(false);
-                    if !prelude && !unary_methods::standard_ops_trait(&path, file, "FnMut") {
+                    if !prelude && !unary_methods::standard_trait(&path, file, "ops", "FnMut") {
                         return None;
                     }
                     // Value receivers need a mutable binding for arbitrary

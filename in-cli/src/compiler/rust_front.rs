@@ -7,6 +7,7 @@ use crate::boundary_ir::{
     BoundaryTransfer, CompileArtifact, IN_ABI_VERSION,
 };
 use crate::boundary_verify::boundary_ir_verify;
+use crate::cargo_linker::CrateRoot;
 use crate::core_ir::{CatchArm, Expr, LoopKind, MatchArm, MatchValueArm, Stmt, Typ};
 use crate::core_ir::{Decl, UnifiedModule};
 use quote::ToTokens;
@@ -22,9 +23,26 @@ mod enums;
 mod function_access;
 mod imports;
 pub(crate) mod integer_parse;
+mod integer_try;
 mod item_macros;
+mod option_try;
+mod scalar_borrows;
+mod stored_results;
 mod type_aliases;
 mod unary_methods;
+mod vector_borrows;
+
+pub(crate) use collections::result_fields;
+pub(crate) use stored_results::record_result_marker;
+pub(crate) const STRING_FROM: &str = "#rust-string-from";
+pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
+pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
+const STRING_NEW: &str = "#rust-string-new";
+const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
 type RustLayoutSpecs = HashMap<String, (BoundaryRepr, Vec<(String, syn::Type)>)>;
 
@@ -33,34 +51,51 @@ pub fn parse_rust_file(path: &Path) -> Result<UnifiedModule, String> {
 }
 
 pub fn parse_rust_artifact(path: &Path) -> Result<CompileArtifact, String> {
-    parse_rust_path_artifact(path, true)
+    parse_rust_path_artifact(path, true, None)
+}
+
+pub(crate) fn parse_rust_crate_without_metadata(
+    path: &Path,
+    role: CrateRoot,
+) -> Result<CompileArtifact, String> {
+    type_aliases::with_cargo_cfg(None, None, role, None, || parse_rust_artifact(path))
 }
 
 pub(crate) fn parse_rust_artifact_with_cargo_cfg(
     path: &Path,
     features: &[String],
     target_cfg: Option<&[String]>,
+    role: CrateRoot,
+    edition: Option<&str>,
+    library: Option<(&str, &Path)>,
 ) -> Result<CompileArtifact, String> {
-    type_aliases::with_cargo_cfg(features, target_cfg, || parse_rust_artifact(path))
+    type_aliases::with_cargo_cfg(Some(features), target_cfg, role, edition, || {
+        parse_rust_path_artifact(path, true, library)
+    })
 }
 
 /// Parse a lazily discovered module without claiming that its source file owns `crate::`.
 pub(crate) fn parse_rust_module_artifact(path: &Path) -> Result<CompileArtifact, String> {
-    parse_rust_path_artifact(path, false)
+    parse_rust_path_artifact(path, false, None)
 }
 
-fn parse_rust_path_artifact(path: &Path, owns_crate_root: bool) -> Result<CompileArtifact, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let module_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rust")
-        .to_string();
-    parse_rust_source_unit(
-        &src,
-        &module_id,
+fn read_rust_file(path: &Path) -> Result<syn::File, String> {
+    let src = super::read_source_text(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    syn::parse_file(&src).map_err(|e| format!("rust parse failed in {}: {e}", path.display()))
+}
+
+fn parse_rust_path_artifact(
+    path: &Path,
+    owns_crate_root: bool,
+    library: Option<(&str, &Path)>,
+) -> Result<CompileArtifact, String> {
+    let module_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rust");
+    lower_source_unit(
+        read_rust_file(path)?,
+        module_id,
         path.parent().unwrap_or(Path::new(".")),
         owns_crate_root,
+        library,
     )
 }
 
@@ -77,26 +112,43 @@ pub fn parse_rust_artifact_source_with_dir(
     module_id: &str,
     base_dir: &Path,
 ) -> Result<CompileArtifact, String> {
-    parse_rust_source_unit(src, module_id, base_dir, true)
+    let file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    lower_rust_file(file, module_id, base_dir, true)
 }
 
-fn parse_rust_source_unit(
-    src: &str,
+pub(super) fn lower_rust_file(
+    file: syn::File,
     module_id: &str,
     base_dir: &Path,
     owns_crate_root: bool,
 ) -> Result<CompileArtifact, String> {
-    let mut file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    lower_source_unit(file, module_id, base_dir, owns_crate_root, None)
+}
+
+fn lower_source_unit(
+    mut file: syn::File,
+    module_id: &str,
+    base_dir: &Path,
+    owns_crate_root: bool,
+    library: Option<(&str, &Path)>,
+) -> Result<CompileArtifact, String> {
     // Build one source catalog before lowering any module. Parsing external files
     // as independent roots loses crate/super imports, visibility and alias proofs.
-    load_source_modules(&mut file.items, base_dir, base_dir, &mut HashSet::new(), 0)?;
-    item_macros::expand(&mut file)?;
-    let catalog = if owns_crate_root {
+    let prepare = |file: &mut syn::File, dir: &Path| {
+        load_source_modules(&mut file.items, dir, dir, &mut HashSet::new(), 0)?;
+        item_macros::expand(file)
+    };
+    prepare(&mut file, base_dir)?;
+    let catalog = if let Some((name, path)) = library {
+        let mut sibling = read_rust_file(path)?;
+        prepare(&mut sibling, path.parent().unwrap_or(Path::new(".")))?;
+        type_aliases::Catalog::binary(&file, name, &sibling)
+    } else if owns_crate_root {
         type_aliases::Catalog::new(&file)
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
     let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
@@ -160,7 +212,7 @@ fn load_source_modules(
         if !active.insert(canonical.clone()) {
             return Err(format!("cyclic Rust source module: {}", path.display()));
         }
-        let source = std::fs::read_to_string(&path)
+        let source = super::read_source_text(&path)
             .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
         let mut file = syn::parse_file(&source)
             .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
@@ -223,7 +275,24 @@ fn lower_file_items_at(
             _ => None,
         })
         .collect();
+    let mut self_functions = HashMap::new();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        // Resolve self::f with the lexical bindings below so a local f cannot capture it.
+        if let Expr::Ident(name) = expr
+            && let Some(local) = name.strip_prefix("self::")
+            && !local.contains("::")
+            && declared.contains(local)
+        {
+            self_functions.insert(name.clone(), local.to_owned());
+        }
+        // Keep a proven crate-relative target out of module-local name rewrites.
+        if let Expr::Ident(name) = expr
+            && let Some(target) = name.strip_prefix(option_try::STR_CALLBACK)
+            && declared.contains(target)
+        {
+            *name = target.to_owned();
+            return;
+        }
         let Expr::Call { callee, .. } = expr else {
             return;
         };
@@ -250,6 +319,7 @@ fn lower_file_items_at(
             _ => None,
         })
         .flatten()
+        .chain(self_functions)
         .collect();
     rewrite_global_references(&mut module.decls, &references, file);
     let references = module
@@ -262,6 +332,10 @@ fn lower_file_items_at(
         .collect();
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
+    let mut result_patterns = HashSet::new();
+    let mut captured = HashSet::new();
+    let mut record_targets = HashSet::new();
+    let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
             Decl::Function { name, .. } | Decl::Global { name, .. } => name.clone(),
@@ -276,6 +350,9 @@ fn lower_file_items_at(
                 init: Some(init), ..
             } => crate::core_bindings::reserve_expr(init, &mut referenced),
             _ => {}
+        }
+        if referenced.iter().any(|name| integer_try::is_consumer(name)) {
+            checked_callers.insert(caller.clone(), 0);
         }
         let failures = referenced
             .iter()
@@ -308,7 +385,41 @@ fn lower_file_items_at(
             }
         }
         crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(declaration), &mut |expr| {
+            if let Some((target, _)) = matched_source_call(expr) {
+                result_patterns.insert(target.clone());
+            }
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(target) = callee.as_ref()
+            {
+                if args.iter().any(stored_results::constructor) {
+                    result_patterns.insert(target.clone());
+                }
+                if args
+                    .iter()
+                    .any(|arg| option_try::method_args(arg, "as_deref").is_some())
+                {
+                    record_targets
+                        .insert(target.strip_prefix("crate::").unwrap_or(target).to_owned());
+                }
+            }
             if let Expr::Ident(name) = expr {
+                if let Some(target) = name
+                    .strip_prefix(LET_OK)
+                    .or_else(|| name.strip_prefix(RESULT_OK))
+                    .or_else(|| name.strip_prefix(stored_results::CAPTURE))
+                    .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
+                {
+                    if name.starts_with(stored_results::CAPTURE_DISCARD_ERR) {
+                        record_targets.insert(target.to_owned());
+                    }
+                    if name.starts_with(stored_results::CAPTURE)
+                        || name.starts_with(stored_results::CAPTURE_DISCARD_ERR)
+                    {
+                        captured.insert(target.to_owned());
+                    }
+                    result_patterns.insert(target.to_owned());
+                    return;
+                }
                 let target = name.strip_prefix("crate::").unwrap_or(name);
                 if name.contains("::")
                     && (owns_crate_root || !name.starts_with("crate::"))
@@ -340,8 +451,24 @@ fn lower_file_items_at(
             }
         });
     }
+    if !record_targets.is_empty() && owns_crate_root && !type_aliases::linked_crate() {
+        stored_results::mark_record_results(file, &mut module.decls, &access, &record_targets);
+    }
+    if !result_patterns.is_empty() {
+        resolve_result_patterns(module, &access, &result_patterns);
+    }
+    option_try::lower(file, &mut module.decls, &mut checked_callers, &captured);
+    if !checked_callers.is_empty() {
+        integer_try::resolve(
+            file,
+            &mut module.decls,
+            checked_callers,
+            &function_names,
+            owns_crate_root && !type_aliases::linked_crate(),
+        );
+    }
     if owns_crate_root {
-        let private_root_fns: HashSet<String> = file
+        let private_root_fns: HashMap<String, &syn::ItemFn> = file
             .items
             .iter()
             .filter_map(|item| match item {
@@ -349,12 +476,13 @@ fn lower_file_items_at(
                     if matches!(function.vis, syn::Visibility::Inherited)
                         && function.sig.generics.params.is_empty() =>
                 {
-                    Some(function.sig.ident.to_string())
+                    Some((function.sig.ident.to_string(), function))
                 }
                 _ => None,
             })
             .collect();
         if !private_root_fns.is_empty() {
+            scalar_borrows::lower(&mut module.decls, &private_root_fns);
             let mut referenced = HashSet::new();
             crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| match expr {
                 Expr::Ident(name) => {
@@ -381,7 +509,7 @@ fn lower_file_items_at(
                     ..
                 } = decl
                     && type_params.is_empty()
-                    && private_root_fns.contains(name)
+                    && private_root_fns.contains_key(name)
                     && !referenced.contains(name)
                     && let Some(Stmt::Expr(Expr::Unary { op, expr })) = body.first()
                     && matches!(expr.as_ref(), Expr::UnitLit)
@@ -402,7 +530,10 @@ fn lower_file_items_at(
             }
         }
     }
+    let first_constructor = module.decls.len();
     register_explicit_vector_constructors(module);
+    let (decls, constructors) = module.decls.split_at_mut(first_constructor);
+    vector_borrows::lower(decls, constructors, owns_crate_root.then_some(file));
     refuse_static_array_value_uses(module);
     crate::typecheck::rust_integers::mark_declaration_origins(&mut module.decls);
     crate::typecheck::TypeChecker::new().resolve_unary_methods(module, &artifact.unary_methods)?;
@@ -426,6 +557,17 @@ fn register_explicit_vector_constructors(module: &mut UnifiedModule) {
             return;
         };
         if names.contains(name) {
+            return;
+        }
+        // Resolve empty constructors before closure lifting can mistake the
+        // qualified callee for a captured local. Its element type is still inferred.
+        if matches!(
+            name.as_str(),
+            "Vec::new" | "std::vec::Vec::new" | "alloc::vec::Vec::new"
+        ) && args.is_empty()
+            && !(name == "Vec::new" && shadowed)
+        {
+            *expr = Expr::ArrayLit(vec![]);
             return;
         }
         if matches!(
@@ -483,11 +625,11 @@ fn register_explicit_vector_constructors(module: &mut UnifiedModule) {
             return;
         };
         if matches!(item, syn::Type::Infer(_)) {
-            **callee = Expr::Ident(if owner.ends_with("::with_capacity") {
-                crate::core_ir::VECTOR_ALLOCATION.into()
+            if owner.ends_with("::with_capacity") {
+                **callee = Expr::Ident(crate::core_ir::VECTOR_ALLOCATION.into());
             } else {
-                owner
-            });
+                *expr = Expr::ArrayLit(vec![]);
+            }
             return;
         }
         // References need an ownership model; do not erase them into scalar elements.
@@ -611,8 +753,9 @@ fn refuse_static_array_value_uses(module: &mut UnifiedModule) {
                             | "is_empty"
                             | "__method__len"
                             | "__method__is_empty"
-                            | "#receiver-method:len"
-                            | "#receiver-method:is_empty"
+                    ) || matches!(
+                        crate::core_ir::receiver_name(name),
+                        Some("len" | "is_empty")
                     ) || name.ends_with("::is_empty"));
                 let store = matches!(
                     name,
@@ -799,17 +942,21 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
         }
         match item {
             syn::Item::ExternCrate(value) => {
+                use syn::ext::IdentExt;
                 let alias = value
                     .rename
                     .as_ref()
                     .map(|(_, name)| name)
                     .unwrap_or(&value.ident);
                 check_name(alias)?;
-                // shortcut: external aliases need crate identity resolution before primitive folding.
-                if (alias == "std" || alias == "core")
-                    && value.ident != "std"
-                    && value.ident != "core"
-                {
+                let alias = alias.unraw();
+                let source = value.ident.unraw();
+                // A self alias has a known identity. Keep the folding guard if
+                // the source actually refers to its primitive namespace.
+                if (alias == "std" || alias == "core") && source != "std" && source != "core" {
+                    if source == "self" && !type_aliases::uses_primitive_namespace(items, &alias) {
+                        continue;
+                    }
                     return Err(format!(
                         "rust front: external primitive root `{alias}` requires crate identity resolution"
                     ));
@@ -837,12 +984,13 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                     }
                 }
                 for (binding, path) in imported(&value.tree, "") {
-                    if let Err(error) = check_name(&syn::Ident::new(&binding, value.use_token.span))
+                    let binding = binding.strip_prefix("r#").unwrap_or(&binding);
+                    if let Err(error) = check_name(&syn::Ident::new(binding, value.use_token.span))
                     {
                         let primitive = path
                             .strip_prefix("core::primitive::")
                             .or_else(|| path.strip_prefix("std::primitive::"));
-                        if primitive != Some(binding.as_str()) {
+                        if primitive != Some(binding) {
                             return Err(error);
                         }
                     }
@@ -943,6 +1091,7 @@ fn lower_file_items_at_visited(
     let mut decls = Vec::new();
     let mut access = function_access::FunctionAccessFacts::collect(file);
     let mut unary_methods = unary_methods::collect(file);
+    let clone_providers = std::cell::OnceCell::new();
     let mut external_modules: Vec<(String, type_aliases::Presence)> = Vec::new();
     let mut uses: Vec<syn::ItemUse> = Vec::new();
 
@@ -981,7 +1130,7 @@ fn lower_file_items_at_visited(
                     values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
                 });
                 let traits = type_aliases::generic_trait_bounds(&function);
-                let mut declaration = lower_fn(function);
+                let mut declaration = lower_fn(function, None);
                 if let (Some(arity), Decl::Function { body, .. }) =
                     (explicit_arity, &mut declaration)
                 {
@@ -1080,6 +1229,7 @@ fn lower_file_items_at_visited(
             syn::Item::Impl(i) => {
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
+                    option_try::lower_method(file, i, &mut method);
                     if let Some((target, proof)) = &proof
                         && let Decl::Function { name, body, .. } = &mut method
                         && name == target
@@ -1098,6 +1248,8 @@ fn lower_file_items_at_visited(
             syn::Item::Enum(e) => {
                 if let Some(owned) = enums::declarations(e) {
                     decls.extend(owned);
+                    decls.extend(derive_macros::enum_clone(e, file, &clone_providers));
+                    decls.extend(derive_macros::enum_copy(e, file));
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
@@ -1184,7 +1336,7 @@ fn lower_file_items_at_visited(
                                 sig: method.sig.clone(),
                                 block: Box::new(block.clone()),
                             };
-                            let mut declaration = lower_fn(f);
+                            let mut declaration = lower_fn(f, None);
                             if let Decl::Function { name, .. } = &mut declaration {
                                 // A default body belongs to its trait, never the free-function namespace.
                                 *name = format!("{}::{name}", tr.ident);
@@ -1332,12 +1484,12 @@ fn load_external_module(
     if !visited.insert(canonical) {
         return Ok(None);
     }
-    let source = std::fs::read_to_string(&path)
+    let source = super::read_source_text(&path)
         .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
     let mut artifact =
@@ -1422,20 +1574,8 @@ fn prefix_module_decls(mut decls: Vec<Decl>, module: &str, file: &syn::File) -> 
         };
         let mut scope = name.rsplit_once("::").map(|(scope, _)| scope).unwrap_or("");
         if associated {
-            let mut owner = scope;
-            loop {
-                if nominal_names.contains_key(owner) {
-                    scope = owner
-                        .rsplit_once("::")
-                        .map(|(scope, _)| scope)
-                        .unwrap_or("");
-                    break;
-                }
-                let Some((parent, _)) = owner.rsplit_once("::") else {
-                    break;
-                };
-                owner = parent;
-            }
+            scope =
+                crate::core_bindings::impl_module(scope, |owner| nominal_names.contains_key(owner));
         }
         let scope = scope.to_string();
         let resolve = |name: &str, mapping: &HashMap<String, String>| {
@@ -2138,10 +2278,10 @@ impl Drop for PrimitiveRootScope {
     }
 }
 
-// Like the Neg root proof, unresolved imports/globs cannot establish an external identity.
+// Unresolved imports/globs cannot establish a standard root or prelude constructor.
 fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> HashSet<String> {
     fn binding(name: &syn::Ident, roots: &mut HashSet<String>) {
-        if name == "std" || name == "core" {
+        if name == "std" || name == "core" || name == "Ok" || name == "Err" {
             roots.insert(name.to_string());
         }
     }
@@ -2156,7 +2296,7 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
                 }
             }
             syn::UseTree::Glob(_) => {
-                roots.extend(["std".into(), "core".into()]);
+                roots.extend(["std".into(), "core".into(), "Ok".into(), "Err".into()]);
             }
         }
     }
@@ -2166,6 +2306,15 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
             continue;
         }
         match item {
+            syn::Item::Fn(value) if value.sig.ident == "Ok" || value.sig.ident == "Err" => {
+                binding(&value.sig.ident, &mut roots)
+            }
+            syn::Item::Const(value) if value.ident == "Ok" || value.ident == "Err" => {
+                binding(&value.ident, &mut roots)
+            }
+            syn::Item::Static(value) if value.ident == "Ok" || value.ident == "Err" => {
+                binding(&value.ident, &mut roots)
+            }
             syn::Item::Mod(value) => binding(&value.ident, &mut roots),
             syn::Item::Struct(value) => binding(&value.ident, &mut roots),
             syn::Item::Enum(value) => binding(&value.ident, &mut roots),
@@ -2343,6 +2492,27 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             if method_presence == type_aliases::Presence::Inactive {
                 continue;
             }
+            // A concrete inherent function without a receiver has the same
+            // argument and Result rules as a free function. Keep its Self scope.
+            if method_presence == type_aliases::Presence::Active
+                && i.trait_.is_none()
+                && i.generics.params.is_empty()
+                && i.generics.where_clause.is_none()
+                && method.sig.receiver().is_none()
+                && method.sig.generics.params.is_empty()
+                && method.sig.generics.where_clause.is_none()
+            {
+                decls.push(lower_fn(
+                    syn::ItemFn {
+                        attrs: method.attrs.clone(),
+                        vis: method.vis.clone(),
+                        sig: method.sig.clone(),
+                        block: Box::new(method.block.clone()),
+                    },
+                    Some(i),
+                ));
+                continue;
+            }
             let _type_parameters = type_aliases::generic_scope(&method.sig.generics);
             let _primitive_roots =
                 PrimitiveRootScope::new(primitive_root_generics(&method.sig.generics), true);
@@ -2352,7 +2522,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
             // Prepend self param if present
-            let params: Vec<(String, Typ)> = f
+            let mut params: Vec<(String, Typ)> = f
                 .sig
                 .inputs
                 .iter()
@@ -2364,7 +2534,12 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     syn::FnArg::Receiver(recv) => {
                         let proof = map_type(&i.self_ty);
                         let runtime = Typ::Named(self_type.clone());
-                        let typ = if recv.reference.is_some() {
+                        let typ = if recv.reference.is_some()
+                            && recv.mutability.is_none()
+                            && matches!(&proof, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+                        {
+                            crate::core_ir::rust_references::shared_str()
+                        } else if recv.reference.is_some() {
                             crate::core_ir::rust_references::typ(
                                 crate::core_ir::rust_references::ReferenceType {
                                     mutable: recv.mutability.is_some(),
@@ -2391,13 +2566,51 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     map_type(ty)
                 }
             };
-            let mut local_types = HashMap::new();
+            let mut local_types = signature_locals;
             // Add self type to local types for method dispatch
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
-                local_types.insert(format!("{LENGTH_LOCAL}{pname}"), String::new());
             }
-            let mut body = lower_block_with_types(&f.block, &mut local_types);
+            // A ref pattern borrows the incoming slot, not the caller's place.
+            let mut body = Vec::new();
+            for ((name, _), arg) in params.iter_mut().zip(&f.sig.inputs) {
+                if let syn::FnArg::Typed(arg) = arg
+                    && let syn::Pat::Ident(binding) = arg.pat.as_ref()
+                    && binding.by_ref.is_some()
+                {
+                    let incoming = format!("#ref-param-{name}");
+                    let local = std::mem::replace(name, incoming.clone());
+                    let op = if binding.mutability.is_some() {
+                        crate::core_ir::rust_references::MUTABLE_VALUE
+                    } else {
+                        crate::core_ir::rust_references::SHARED_VALUE
+                    };
+                    body.push(Stmt::Let(
+                        local,
+                        None,
+                        Expr::Unary {
+                            op: op.into(),
+                            expr: Box::new(Expr::Call {
+                                callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                                args: vec![Expr::Ident(incoming)],
+                            }),
+                        },
+                    ));
+                }
+            }
+            body.extend(lower_block_with_types(
+                &f.block,
+                &mut local_types,
+                Some(&ret),
+            ));
+            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+            if i.trait_.is_none()
+                && i.generics.params.is_empty()
+                && i.generics.where_clause.is_none()
+                && !f.sig.generics.params.is_empty()
+            {
+                mark_generic_template(&mut body, &f.sig.generics);
+            }
             if let Some((_, trait_path, _)) = &i.trait_
                 && let Some(failure) = type_aliases::trait_path_failure(trait_path)
             {
@@ -2477,8 +2690,9 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     format!("{owner}::{member}")
                 }
                 Ok(owner)
-                    if crate::core_ir::rust_floats::kind(&owner).is_some()
-                        && matches!(member, "from_bits" | "to_bits") =>
+                    if crate::core_ir::rust_floats::kind(&owner)
+                        .and_then(|kind| kind.method(member))
+                        .is_some() =>
                 {
                     let Typ::Named(owner) = owner else {
                         return None;
@@ -2568,8 +2782,115 @@ fn type_to_string(ty: &Typ) -> String {
     }
 }
 
-fn lower_fn(f: syn::ItemFn) -> Decl {
-    lower_fn_with_types(f, &mut HashMap::new())
+fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Signature> {
+    let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
+        return None;
+    };
+    if !matches!(expr.as_ref(), Expr::UnitLit) {
+        return None;
+    }
+    crate::core_ir::rust_callables::decode_declaration(op)
+}
+
+fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+    let Typ::Named(name) = source else {
+        return None;
+    };
+    let fields = crate::core_ir::tuples::fields(name)?;
+    let [(_, Typ::Named(owner)), (_, ok), (_, error)] = fields.as_slice() else {
+        return None;
+    };
+    (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
+}
+
+fn source_owned_string(source: &Typ) -> bool {
+    matches!(source, Typ::Named(name) if name == SOURCE_STRING)
+}
+
+// Only a direct call can transfer a proven record through the success slot.
+// The stored Result and Copy predicates deliberately remain scalar-only.
+pub(crate) fn source_direct_result(source: &Typ, record: Option<&Typ>) -> Option<(Typ, Typ)> {
+    source_result(source).filter(|(ok, error)| {
+        (stored_results::scalar_payload(ok)
+            || matches!((ok, record), (Typ::Named(identity), Some(Typ::Named(owner)))
+                if crate::core_ir::source_types::nominal_identity(identity) == Some(owner.as_str())))
+            && (stored_results::scalar_payload(error) || source_owned_string(error))
+    })
+}
+
+// The error slot belongs to a returning call. A local or parameter holding
+// Result<T, E> needs its own tag and payload, even if T itself is an Option.
+fn binding_type(ty: &syn::Type) -> Typ {
+    let runtime = map_type(ty);
+    if matches!(ty, syn::Type::Path(_))
+        && let Ok(source) = type_aliases::source_signature_type(ty)
+        && source_result(&source).is_some()
+    {
+        return collections::storage(&source).unwrap_or_else(|| {
+            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "stored Result requires both payload layouts".into(),
+            )
+            .typ()
+        });
+    }
+    runtime
+}
+
+// Keep the lifetime proof for a direct return before map_type erases it.
+// A guard may also return a tied input, but not a local or a different call.
+fn mark_option_reborrow(
+    sig: &syn::Signature,
+    params: &[(String, Typ)],
+    ret: &Typ,
+    body: &mut [Stmt],
+) {
+    let Some((Stmt::Return(Some(Expr::Call { callee, args })), guards)) = body.split_last_mut()
+    else {
+        return;
+    };
+    let Expr::Ident(name) = callee.as_mut() else {
+        return;
+    };
+    if crate::core_ir::receiver_name(name) != Some("unwrap_or")
+        || *ret != crate::core_ir::rust_references::shared_str()
+        || !matches!(args.first(), Some(Expr::Call { callee, .. })
+            if matches!(callee.as_ref(), Expr::Ident(name)
+                if matches!(crate::core_ir::receiver_name(name), Some("as_deref" | "or"))))
+    {
+        return;
+    }
+    for guard in guards {
+        if !matches!(guard, Stmt::If { then_body, else_body, .. }
+            if else_body.is_empty() && matches!(then_body.as_slice(), [Stmt::Return(Some(Expr::Ident(id)))]
+                if params.iter().any(|(param, typ)| param == id && typ == ret)))
+        {
+            return;
+        }
+    }
+    let syn::ReturnType::Type(_, output) = &sig.output else {
+        return;
+    };
+    let syn::Type::Reference(output) = output.as_ref() else {
+        return;
+    };
+    let lifetime = output.lifetime.as_ref().map(|l| &l.ident);
+    if lifetime.is_none() && sig.inputs.len() != 1
+        || lifetime.is_some_and(|l| !sig.generics.lifetimes().any(|p| p.lifetime.ident == *l))
+    {
+        return;
+    }
+    for arg in &sig.inputs {
+        let syn::Type::Reference(input) = (match arg {
+            syn::FnArg::Receiver(r) => r.ty.as_ref(),
+            syn::FnArg::Typed(t) => t.ty.as_ref(),
+        }) else {
+            return;
+        };
+        if input.mutability.is_some() || input.lifetime.as_ref().map(|l| &l.ident) != lifetime {
+            return;
+        }
+    }
+    name.push_str(crate::core_ir::rust_options::REBORROW);
 }
 
 fn declared_type_parameters(generics: &syn::Generics) -> Vec<String> {
@@ -2597,12 +2918,32 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
     }
 }
 
-fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>) -> Decl {
+fn ref_parameter_failure(sig: &syn::Signature) -> Option<Stmt> {
+    sig.inputs
+        .iter()
+        .any(|arg| {
+            matches!(arg, syn::FnArg::Typed(pat)
+            if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
+        })
+        .then(|| {
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "a ref parameter pattern borrows the incoming value".into(),
+                )
+                .symbol(),
+            ))
+        })
+}
+
+fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
-    let name = f.sig.ident.to_string();
-    let signature_locals = signature_length_locals(&f.sig);
-    let _length_shadows = LengthShadowScope::new(&signature_locals);
+    let name = implementation.map_or_else(
+        || f.sig.ident.to_string(),
+        |i| impl_method_symbol(i, &f.sig.ident),
+    );
+    let mut local_types = signature_length_locals(&f.sig);
+    let _length_shadows = LengthShadowScope::new(&local_types);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2612,23 +2953,53 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
                 let pname = pattern_name(&pat_ty.pat)
                     .unwrap_or_else(|| format!("arg_{}", params_fallback_idx(&pat_ty.pat)));
                 // Track parameter types for method dispatch
-                let ty = map_type(&pat_ty.ty);
+                let ty = binding_type(&pat_ty.ty);
                 local_types.insert(pname.clone(), type_to_string(&ty));
-                local_types.insert(format!("{LENGTH_LOCAL}{pname}"), String::new());
                 (pname, ty)
             }
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
-    let ret = match &f.sig.output {
-        syn::ReturnType::Default => Typ::Void,
-        syn::ReturnType::Type(_, ty) => {
-            let _inputs = type_aliases::return_inputs(&f.sig, &params);
-            map_type(ty)
-        }
+    let (ret, signature) = {
+        let _inputs = type_aliases::return_inputs(&f.sig, &params);
+        let ret = match &f.sig.output {
+            syn::ReturnType::Default => Typ::Void,
+            syn::ReturnType::Type(_, ty) => map_type(ty),
+        };
+        (
+            ret,
+            type_aliases::source_callable_signature(
+                &f.sig,
+                implementation.map(|i| i.self_ty.as_ref()),
+            ),
+        )
     };
-    let mut body = lower_block_with_types(&f.block, local_types);
-    match type_aliases::source_callable_signature(&f.sig) {
+    if let Ok(sig) = &signature {
+        if let Some((_, error)) = source_result(&sig.result) {
+            local_types.insert(RESULT_RETURN.into(), type_to_string(&error));
+        } else {
+            local_types.insert(NON_RESULT_RETURN.into(), String::new());
+        }
+    }
+    let collected_map = collections::infer_cloned_pair_maps(&mut f);
+    let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
+    if collected_map {
+        // The iterator shortcut cannot turn a slice header into a map.
+        body.insert(
+            0,
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "collecting a Rust HashMap requires owned entry storage".into(),
+                )
+                .symbol(),
+            )),
+        );
+    }
+    if let Some(failure) = ref_parameter_failure(&f.sig) {
+        body.insert(0, failure);
+    }
+    mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+    match signature {
         Ok(signature) => body.insert(
             0,
             Stmt::Expr(Expr::Unary {
@@ -2641,7 +3012,20 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         }
         Err(_) => {} // No source callable proof is preferable to a guessed ABI.
     }
-    if !f.sig.generics.params.is_empty() {
+    mark_generic_template(&mut body, &f.sig.generics);
+    let mut declaration = Decl::Function {
+        name,
+        params,
+        ret,
+        body,
+        type_params: vec![],
+    };
+    retain_generic_scope(&mut declaration, declared_type_parameters(&f.sig.generics));
+    declaration
+}
+
+fn mark_generic_template(body: &mut Vec<Stmt>, generics: &syn::Generics) {
+    if !generics.params.is_empty() {
         body.insert(
             0,
             Stmt::Expr(Expr::Unary {
@@ -2650,21 +3034,17 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             }),
         );
     }
-    if f.sig.generics.where_clause.is_some()
-        || f.sig
-            .generics
-            .params
-            .iter()
-            .any(|parameter| match parameter {
-                syn::GenericParam::Type(parameter) => {
-                    !parameter.bounds.is_empty() || parameter.default.is_some()
-                }
-                _ => true,
-            })
+    if generics.where_clause.is_some()
+        || generics.params.iter().any(|parameter| match parameter {
+            syn::GenericParam::Type(parameter) => {
+                !parameter.bounds.is_empty() || parameter.default.is_some()
+            }
+            _ => true,
+        })
     {
         body.insert(
             0,
-            Stmt::Expr(if f.sig.generics.params.is_empty() {
+            Stmt::Expr(if generics.params.is_empty() {
                 Expr::Ident(
                     crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                         "concrete where-clause obligations require constraint resolution".into(),
@@ -2679,15 +3059,6 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             }),
         );
     }
-    let mut declaration = Decl::Function {
-        name,
-        params,
-        ret,
-        body,
-        type_params: vec![],
-    };
-    retain_generic_scope(&mut declaration, declared_type_parameters(&f.sig.generics));
-    declaration
 }
 
 fn params_fallback_idx(pat: &syn::Pat) -> usize {
@@ -2747,6 +3118,28 @@ fn nominal_path_name(path: &syn::Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("::")
+}
+
+fn explicit_generic_target(name: String, arguments: &syn::AngleBracketedGenericArguments) -> Expr {
+    let types = arguments
+        .args
+        .iter()
+        .map(|argument| match argument {
+            syn::GenericArgument::Type(syn::Type::Infer(_)) => Ok(Typ::Generic("_".into())),
+            syn::GenericArgument::Type(typ) => generic_argument_type(typ),
+            _ => Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "explicit lifetime and const arguments require generic constraint resolution"
+                    .into(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match types {
+        Ok(types) => Expr::Unary {
+            op: crate::core_ir::rust_generics::arguments(&types),
+            expr: Box::new(Expr::Ident(name)),
+        },
+        Err(failure) => Expr::Ident(failure.symbol()),
+    }
 }
 
 fn generic_argument_type(
@@ -2914,10 +3307,25 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
             .symbol(),
         );
     }
-    let known_wrapping = call_target
+    let known_method = call_target
         && matches!(member.arguments, syn::PathArguments::None)
-        && crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string()).is_some();
+        && (member.ident == "from"
+            || crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string())
+                .is_some());
     let owner_type = type_aliases::resolve_value_owner(&owner);
+    if call_target
+        && matches!(member.arguments, syn::PathArguments::None)
+        && matches!(owner_type, Ok(Some(Typ::String)))
+        && !ambiguous_primitive_root(&owner)
+        && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
+    {
+        if member.ident == "new" {
+            return Some(STRING_NEW.into());
+        }
+        if member.ident == "from" && type_aliases::current()?.standard_conversion("from") {
+            return Some(STRING_FROM.into());
+        }
+    }
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
         && let Ok(Some(typ)) = &owner_type
@@ -2967,7 +3375,7 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
     {
         return Some(integer_parse::U64_PARSE.into());
     }
-    if !known_constant && !known_wrapping {
+    if !known_constant && !known_method {
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "unresolved primitive associated value `{}`",
@@ -3006,7 +3414,7 @@ fn rust_float_member(path: &syn::Path, call_target: bool) -> Option<String> {
     }
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
-        && matches!(member.ident.to_string().as_str(), "to_bits" | "from_bits")
+        && kind.method(&member.ident.to_string()).is_some()
     {
         Some(format!("#rust-float-{}::{}", kind.name(), member.ident))
     } else {
@@ -3044,12 +3452,14 @@ fn scoped_vector_path(
     for segment in &mut result.segments {
         if let syn::PathArguments::AngleBracketed(arguments) = &mut segment.arguments {
             for argument in &mut arguments.args {
-                if let syn::GenericArgument::Type(syn::Type::Path(ty)) = argument
-                    && ty.qself.is_none()
-                    && let Some(Typ::Named(name)) = type_aliases::resolve(&ty.path)?
+                if let syn::GenericArgument::Type(ty) = argument
+                    && let syn::Type::Path(path) = &*ty
+                    && path.qself.is_none()
+                    && let Some(mapped) = type_aliases::resolve(&path.path)?
+                    && let Typ::Named(name) = type_aliases::checked_vector_element(ty, mapped)?
                     && let Some(kind) = crate::core_ir::rust_integer_type_name(&name)
                 {
-                    ty.path = syn::parse_str(kind).map_err(|_| {
+                    *ty = syn::parse_str(kind).map_err(|_| {
                         crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                             "unresolved primitive vector element".into(),
                         )
@@ -3182,6 +3592,11 @@ fn map_type(ty: &syn::Type) -> Typ {
                         type_aliases::source_signature_type(ty),
                         type_aliases::source_signature_type(&standard),
                     ) {
+                        (Ok(source), Ok(standard))
+                            if source == standard && last.as_deref() == Some("str") =>
+                        {
+                            source
+                        }
                         (Ok(source), Ok(standard)) if source == standard => Typ::String,
                         _ => Typ::Named(nominal_path_name(&tp.path)),
                     }
@@ -3215,7 +3630,10 @@ fn map_type(ty: &syn::Type) -> Typ {
                     .and_then(|segment| match &segment.arguments {
                         syn::PathArguments::AngleBracketed(arguments) => {
                             arguments.args.iter().find_map(|arg| match arg {
-                                syn::GenericArgument::Type(ty) => Some(map_type(ty)),
+                                syn::GenericArgument::Type(ty) => Some(
+                                    type_aliases::checked_vector_element(ty, map_type(ty))
+                                        .unwrap_or_else(|failure| failure.typ()),
+                                ),
                                 _ => None,
                             })
                         }
@@ -3241,11 +3659,8 @@ fn map_type(ty: &syn::Type) -> Typ {
                 map_type(&r.elem)
             };
             if matches!(&typ, Typ::Vector(_)) {
-                // shortcut: vector borrows need an address ABI before header mutations can be shared.
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "borrowed Rust vectors require shared header storage".into(),
-                )
-                .typ()
+                // Only a proved direct or forwarded argument owns a shared header.
+                vector_borrows::unsupported().typ()
             } else if matches!(&typ, Typ::Named(name) if crate::core_ir::tuples::fields(name).is_some())
             {
                 // shortcut: tuple borrows need reference types and an address ABI before native execution.
@@ -3280,6 +3695,17 @@ fn map_type(ty: &syn::Type) -> Typ {
 }
 
 const LENGTH_LOCAL: &str = "#rust-length-local:";
+// These keys already track lexical bindings independently of type hints. Keep
+// the binding mode here until dot calls can carry it through name resolution.
+fn binding_mode(pattern: &syn::Pat) -> String {
+    match pattern {
+        syn::Pat::Type(p) => binding_mode(&p.pat),
+        syn::Pat::Paren(p) => binding_mode(&p.pat),
+        syn::Pat::Reference(p) => binding_mode(&p.pat),
+        syn::Pat::Ident(p) if p.mutability.is_some() && p.by_ref.is_none() => "mut".into(),
+        _ => String::new(),
+    }
+}
 thread_local! {
     static LENGTH_SHADOWS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 }
@@ -3288,9 +3714,33 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
         .inputs
         .iter()
         .fold(HashMap::new(), |mut locals, argument| match argument {
-            syn::FnArg::Typed(argument) => length_pattern_locals(&argument.pat, &locals),
-            syn::FnArg::Receiver(_) => {
-                locals.insert(format!("{LENGTH_LOCAL}self"), String::new());
+            syn::FnArg::Typed(argument) => {
+                let mut locals = length_pattern_locals(&argument.pat, &locals);
+                if let syn::Pat::Ident(p) = argument.pat.as_ref()
+                    && p.by_ref.is_none()
+                    && p.subpat.is_none()
+                    && let syn::Type::Reference(r) = argument.ty.as_ref()
+                    && r.mutability.is_some()
+                {
+                    if matches!(r.elem.as_ref(), syn::Type::Array(_)) {
+                        locals.insert(format!("#rust-array:1:{}", p.ident), String::new());
+                    }
+                    if p.mutability.is_none() {
+                        locals.insert(format!("{LENGTH_LOCAL}{}", p.ident), "mut-ref".into());
+                    }
+                }
+                locals
+            }
+            syn::FnArg::Receiver(receiver) => {
+                if receiver.reference.is_some() && receiver.mutability.is_some() {
+                    locals.insert("#rust-mut-self".into(), String::new());
+                }
+                let mode = match (&receiver.reference, &receiver.mutability) {
+                    (Some(_), Some(_)) => "mut-ref",
+                    (None, Some(_)) => "mut",
+                    _ => "",
+                };
+                locals.insert(format!("{LENGTH_LOCAL}self"), mode.into());
                 locals
             }
         })
@@ -3304,7 +3754,7 @@ fn length_pattern_locals(
             syn::Pat::Ident(value) => {
                 let name = value.ident.to_string();
                 locals.remove(&name);
-                locals.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                locals.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(pattern));
                 if let Some((_, pattern)) = &value.subpat {
                     add(pattern, locals);
                 }
@@ -3368,12 +3818,7 @@ fn fixed_array_length(
     type_aliases::usize_length(expression, &shadows)
 }
 
-fn opaque_macro_dependencies(mac: &syn::Macro, local_types: &HashMap<String, String>) -> Expr {
-    let locals: HashSet<String> = local_types
-        .keys()
-        .filter_map(|name| name.strip_prefix(LENGTH_LOCAL).map(str::to_owned))
-        .collect();
-    // Retain missing inference edges without expanding or evaluating the macro.
+fn lower_remaining_macro(mac: &syn::Macro, local_types: &HashMap<String, String>) -> Expr {
     let mut temporary = if mac
         .path
         .segments
@@ -3395,8 +3840,21 @@ fn opaque_macro_dependencies(mac: &syn::Macro, local_types: &HashMap<String, Str
             }
             Ok((value, pattern, guard))
         };
-        parser
-            .parse2(mac.tokens.clone())
+        let parsed = parser.parse2(mac.tokens.clone());
+        if let Ok((value, pattern, None)) = &parsed
+            && mac.path.is_ident("matches")
+            && type_aliases::current().is_some_and(|frame| frame.standard_macro("matches"))
+            && let Some(arms) = enums::text_predicate(pattern, local_types)
+        {
+            return Expr::MatchValue {
+                scrutinee: Box::new(enums::text_scrutinee(lower_expr_with_types(
+                    value,
+                    &mut local_types.clone(),
+                ))),
+                arms,
+            };
+        }
+        parsed
             .map(|(value, pattern, guard)| {
                 let mut body = vec![Stmt::Expr(lower_expr_with_types(
                     &value,
@@ -3433,6 +3891,11 @@ fn opaque_macro_dependencies(mac: &syn::Macro, local_types: &HashMap<String, Str
             })
             .unwrap_or_default()
     };
+    // Unknown macros contribute inference edges, never runtime values.
+    let locals: HashSet<String> = local_types
+        .keys()
+        .filter_map(|name| name.strip_prefix(LENGTH_LOCAL).map(str::to_owned))
+        .collect();
     // The runtime read collector skips unlowered closures. Analyze their scoped
     // bodies too, while keeping these dependency-only expressions non-executable.
     for stmt in &mut temporary {
@@ -3716,10 +4179,28 @@ fn block_import_references(block: &syn::Block) -> HashMap<String, String> {
         .collect()
 }
 
+const MUTABLE_RESULT: &str = "#rust-mutable-result";
+const NON_RESULT_RETURN: &str = "#rust-non-result-return";
+const RESULT_RETURN: &str = "#rust-result-return";
+
 fn lower_block_with_types(
     block: &syn::Block,
     local_types: &mut HashMap<String, String>,
+    result: Option<&Typ>,
 ) -> Vec<Stmt> {
+    // Closures and async blocks introduce a new return target. Ordinary
+    // blocks, match arms and early returns inherit the callable's target.
+    if result.is_none() {
+        local_types.remove(NON_RESULT_RETURN);
+        local_types.remove(RESULT_RETURN);
+    }
+    if let Some(Typ::Named(name)) = result
+        && crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable)
+    {
+        local_types.insert(MUTABLE_RESULT.into(), String::new());
+    } else {
+        local_types.remove(MUTABLE_RESULT);
+    }
     lower_block_inner_with_types(block, true, local_types)
 }
 
@@ -3736,15 +4217,12 @@ fn lower_scoped_block(
     out: &mut Vec<Stmt>,
     local_types: &HashMap<String, String>,
 ) {
-    out.push(Stmt::If {
-        cond: Expr::BoolLit(true),
-        then_body: lower_block_inner_with_types(
-            block,
-            wrap_implicit_return,
-            &mut local_types.clone(),
-        ),
-        else_body: vec![],
-    });
+    // Rust's move checker must distinguish an unconditional scope from
+    // `if true`, which still has two source control-flow edges.
+    out.push(Stmt::Expr(Expr::Block {
+        body: lower_block_inner_with_types(block, wrap_implicit_return, &mut local_types.clone()),
+        result: None,
+    }));
 }
 
 thread_local! {
@@ -3838,9 +4316,9 @@ fn unsupported_pattern_shadows(
         .filter_map(|name| name.strip_prefix(LENGTH_LOCAL).map(str::to_string))
         .collect();
     names.sort();
+    local_types.extend(bindings);
     for name in names {
         local_types.remove(&name);
-        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
         // The source binder is initialized by matching, but its projection is
         // unsupported. A failure call is no invented runtime value; execution
         // contracts reject it while definite initialization can track the bind.
@@ -3880,7 +4358,7 @@ fn tuple_bindings_supported(pattern: &syn::Pat) -> bool {
 }
 fn simple_local_pattern(pattern: &syn::Pat) -> bool {
     match pattern {
-        syn::Pat::Ident(value) => value.subpat.is_none(),
+        syn::Pat::Ident(value) => value.by_ref.is_none() && value.subpat.is_none(),
         syn::Pat::Type(value) => simple_local_pattern(&value.pat),
         syn::Pat::Paren(value) => simple_local_pattern(&value.pat),
         syn::Pat::Reference(value) => simple_local_pattern(&value.pat),
@@ -3964,6 +4442,295 @@ fn lower_tuple_let_bindings(pattern: &syn::Pat, value: Expr, out: &mut Vec<Stmt>
     }
 }
 
+// A direct Result call returns T and signals Err through the error slot. Keep
+// the expected source path until module prefixes and access checks are final.
+const LET_OK: &str = "#rust-let-ok:";
+const RESULT_OK: &str = "#rust-result-ok:";
+const OK_OPTION: &str = "#rust-ok-option";
+
+fn result_pattern_call(
+    pattern: &syn::Pat,
+    value: &syn::Expr,
+    locals: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let syn::Pat::TupleStruct(ok) = pattern else {
+        return None;
+    };
+    let syn::Pat::Ident(binding) = ok.elems.first()? else {
+        return None;
+    };
+    let name = syn::Path::from(binding.ident.clone());
+    if ok.qself.is_some()
+        || !ok.path.is_ident("Ok")
+        || !type_aliases::current()?.implicit_prelude()
+        || ambiguous_primitive_root(&ok.path)
+        || locals.contains_key(&format!("{LENGTH_LOCAL}Ok"))
+        || ok.elems.len() != 1
+        || binding.by_ref.is_some()
+        || binding.subpat.is_some()
+        || type_aliases::resolve_enum_variant(&name, type_aliases::VariantUse::ValuePattern)
+            .ok()?
+            .is_some()
+        || type_aliases::source_type_owned(&name).ok()?
+    {
+        return None;
+    }
+    Some((
+        binding.ident.to_string(),
+        result_call_target(value, locals)?,
+    ))
+}
+
+fn result_call_target(value: &syn::Expr, locals: &HashMap<String, String>) -> Option<String> {
+    let syn::Expr::Call(call) = unparenthesized(value) else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    if function.qself.is_some() || function.path.leading_colon.is_some() {
+        return None;
+    }
+    let mut owner = function.path.clone();
+    let target = owner.segments.pop()?.into_value();
+    if !matches!(target.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let mut module = if owner.segments.is_empty() {
+        if locals.contains_key(&format!("{LENGTH_LOCAL}{}", target.ident)) {
+            return None;
+        }
+        type_aliases::current_module_path()?
+    } else {
+        owner.segments.pop_punct();
+        type_aliases::source_module_path(&owner).ok()??
+    };
+    module.push(target.ident.to_string());
+    Some(module.join("::"))
+}
+
+fn matched_source_call(expr: &mut Expr) -> Option<(&mut String, &[MatchValueArm])> {
+    let Expr::MatchValue { scrutinee, arms } = expr else {
+        return None;
+    };
+    let Expr::Call { callee, .. } = scrutinee.as_mut() else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_mut() else {
+        return None;
+    };
+    Some((name, arms))
+}
+
+fn resolve_result_patterns(
+    module: &mut UnifiedModule,
+    access: &function_access::FunctionAccessFacts,
+    targets: &HashSet<String>,
+) {
+    // The runtime return type alone cannot distinguish Result<T, E> from T.
+    let mut parameters = HashMap::new();
+    let payloads: HashMap<_, _> = module
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Function {
+                name,
+                body,
+                ret,
+                type_params,
+                params,
+            } = decl
+            else {
+                return None;
+            };
+            if !targets.contains(name) || !type_params.is_empty() || !access.contains_function(name)
+            {
+                return None;
+            }
+            let signature = source_signature(body)?;
+            if !signature.ordinary_rust_form() {
+                return None;
+            }
+            // Keep the slot even when its source type has no proven storage.
+            let destinations = params.iter().zip(&signature.parameters)
+                .map(|((_, typ), source)| collections::storage(source).filter(|storage| storage == typ))
+                .collect::<Vec<_>>();
+            parameters.insert(name.clone(), destinations);
+            let (payload, _) = source_result(&signature.result)?;
+            let success = collections::storage(&payload)?;
+            let record = body.iter().any(record_result_marker).then_some(ret);
+            let discard_err = source_direct_result(&signature.result, record).is_some() && success == *ret;
+            (success == *ret
+                || (success == Typ::String
+                    && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
+                .then(|| {
+                    (
+                        name.clone(),
+                        (success, collections::storage(&signature.result), discard_err),
+                    )
+                })
+        })
+        .collect();
+    let destinations = |target: &str| {
+        parameters
+            .get(target)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        // A source enum variant such as Other::Ok follows ordinary match
+        // lowering. It cannot match the erased T of a Result<T, E> call.
+        if let Some((target, arms)) = matched_source_call(expr)
+            && payloads.contains_key(target)
+            && arms.iter().any(|arm| {
+                matches!(
+                    crate::core_ir::MatchPattern::parse(&arm.pattern),
+                    Ok(crate::core_ir::MatchPattern::StructPat { .. })
+                )
+            })
+        {
+            *target = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "a source variant cannot match a Result call's success payload".into(),
+            )
+            .symbol();
+            return;
+        }
+        let Expr::Call { callee, args } = expr else {
+            return;
+        };
+        let Expr::Ident(marker) = callee.as_mut() else {
+            return;
+        };
+        for (argument, slot) in args.iter_mut().zip(destinations(marker)) {
+            if let Some(typ) = slot {
+                stored_results::materialize(argument, typ);
+            }
+        }
+        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE) {
+            if let Some((_, Some(typ), _)) = payloads.get(target)
+                && let [call] = args.as_slice()
+                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+                && let Some(stored) =
+                    stored_results::capture(call.clone(), typ, destinations(target))
+            {
+                *expr = stored;
+            } else {
+                *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "match requires a proven source Result with supported payloads".into(),
+                )
+                .symbol();
+            }
+            return;
+        }
+        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE_DISCARD_ERR) {
+            if let Some((success, _, true)) = payloads.get(target)
+                && let [call] = args.as_slice()
+                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+            {
+                *expr =
+                    catch_result_call(call.clone(), destinations(target), success.clone(), None);
+            } else {
+                *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "match requires a proven source Result with supported payloads".into(),
+                )
+                .symbol();
+            }
+            return;
+        }
+        let as_option = marker.starts_with(RESULT_OK);
+        let Some(target) = marker.strip_prefix(if as_option { RESULT_OK } else { LET_OK }) else {
+            return;
+        };
+        if let Some((typ, _, _)) = payloads.get(target)
+            && let [call, otherwise @ ..] = args.as_mut_slice()
+            && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+        {
+            *expr = catch_result_call(
+                std::mem::replace(call, Expr::UnitLit),
+                destinations(target),
+                typ.clone(),
+                otherwise
+                    .first_mut()
+                    .map(|value| std::mem::replace(value, Expr::UnitLit)),
+            );
+        } else if as_option {
+            // A user-defined `ok` on a different receiver still uses dot lookup.
+            *marker = format!("{}ok", crate::core_ir::METHOD_PREFIX);
+        } else {
+            *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "let Ok requires an owned source Result call".into(),
+            )
+            .symbol();
+            args.truncate(1);
+        }
+    });
+}
+
+fn stage_result_arguments(call: &mut Expr, destinations: &[Option<Typ>]) -> Vec<Stmt> {
+    let Expr::Call { args, .. } = call else {
+        unreachable!("a proven Result call has a callee")
+    };
+    // An argument's `?` exits the caller. Evaluate arguments once, in source
+    // order, before installing the handler for just the receiving call.
+    let mut body = Vec::new();
+    for (index, argument) in args.iter_mut().enumerate() {
+        let name = format!("#rust-let-ok-arg-{index}");
+        let value = std::mem::replace(argument, Expr::Ident(name.clone()));
+        // The temporary now supplies the call's context to values such as None.
+        let expected = destinations.get(index).cloned().flatten();
+        body.push(Stmt::Let(name, expected, value));
+    }
+    body
+}
+
+fn catch_result_call(
+    mut call: Expr,
+    destinations: &[Option<Typ>],
+    payload: Typ,
+    otherwise: Option<Expr>,
+) -> Expr {
+    use crate::core_ir::rust_options;
+    let mut body = stage_result_arguments(&mut call, destinations);
+    // Only this Try's success arm can pass the text to a binding or Some.
+    if payload == Typ::String {
+        call = Expr::Unary {
+            op: crate::core_ir::rust_references::STRING_SUCCESS.into(),
+            expr: Box::new(call),
+        };
+    }
+    let (value, typ, success, failure) = if let Some(otherwise) = otherwise {
+        ("#rust-let-ok-value", payload, call, Stmt::Expr(otherwise))
+    } else {
+        (
+            OK_OPTION,
+            rust_options::typ(payload),
+            Expr::Call {
+                callee: Box::new(Expr::Ident(rust_options::SOME.into())),
+                args: vec![call],
+            },
+            Stmt::Assign(
+                OK_OPTION.into(),
+                Expr::Call {
+                    callee: Box::new(Expr::Ident(rust_options::NONE.into())),
+                    args: vec![],
+                },
+            ),
+        )
+    };
+    body.push(Stmt::Declare(value.into(), typ));
+    body.push(Stmt::Try {
+        body: vec![Stmt::Assign(value.into(), success)],
+        catches: vec![CatchArm {
+            pattern: "_".into(),
+            body: vec![failure],
+        }],
+    });
+    Expr::Block {
+        body,
+        result: Some(Box::new(Expr::Ident(value.into()))),
+    }
+}
+
 /// Match-bound names are scoped to an arm in Core IR. Return them as a tuple
 /// before introducing the surrounding let bindings, preserving the old scope
 /// for both the initializer and the diverging else branch.
@@ -3977,6 +4744,42 @@ fn lower_let_else(
     if matches!(pattern, syn::Pat::Type(_)) {
         return None;
     }
+    // Outer(item @ Inner(_)) binds the entire payload. Test its tag in the
+    // arm scope so either mismatch reaches the same, unshadowed else branch.
+    let outer_pattern;
+    let mut guard = None;
+    let pattern = if let syn::Pat::TupleStruct(outer) = pattern
+        && outer.elems.len() == 1
+        && let syn::Pat::Ident(binding) = &outer.elems[0]
+        && let Some((_, subpattern)) = &binding.subpat
+    {
+        let syn::Pat::TupleStruct(inner) = subpattern.as_ref() else {
+            return None;
+        };
+        for constructor in [outer, inner] {
+            let (_, variant, _) = type_aliases::enum_variant(&constructor.path)?;
+            if constructor.qself.is_some()
+                || !matches!(variant.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1)
+            {
+                return None;
+            }
+        }
+        let name = &binding.ident;
+        if binding.by_ref.is_some()
+            || binding.mutability.is_some()
+            || type_aliases::enum_variant(&syn::Path::from(name.clone())).is_some()
+            || inner.elems.len() != 1
+            || !matches!(inner.elems[0], syn::Pat::Wild(_))
+        {
+            return None;
+        }
+        let path = &outer.path;
+        outer_pattern = syn::parse_quote!(#path(#name));
+        guard = Some(quote::quote!(if match #name { #inner => true, _ => false }));
+        &outer_pattern
+    } else {
+        pattern
+    };
     struct Bindings {
         names: Vec<syn::Ident>,
         unsupported: bool,
@@ -4008,9 +4811,11 @@ fn lower_let_else(
         unsupported: false,
     };
     syn::visit::Visit::visit_pat(&mut bindings, pattern);
-    if bindings.unsupported {
-        return None;
-    }
+    let result = if bindings.unsupported {
+        Some(result_pattern_call(pattern, &init.expr, local_types)?)
+    } else {
+        None
+    };
     let otherwise_value = lower_expr_with_types(otherwise, &mut local_types.clone());
     if !crate::core_ir::expr_diverges(&otherwise_value) {
         return Some(vec![Stmt::Expr(Expr::Ident(
@@ -4020,18 +4825,29 @@ fn lower_let_else(
             .symbol(),
         ))]);
     }
+    if let Some((name, target)) = result {
+        let value = Expr::Call {
+            callee: Box::new(Expr::Ident(format!("{LET_OK}{target}"))),
+            args: vec![
+                lower_fallible_expr(&init.expr, local_types),
+                otherwise_value,
+            ],
+        };
+        *local_types = length_pattern_locals(pattern, local_types);
+        return Some(vec![Stmt::Let(name, None, value)]);
+    }
     let names = &bindings.names;
     let value = &init.expr;
     let block: syn::Block = syn::parse_quote!({
         let (#(#names,)*) = match #value {
-            #pattern => (#(#names,)*),
+            #pattern #guard => (#(#names,)*),
             _ => #otherwise,
         };
     });
-    Some(lower_block_no_implicit_return_with_types(
-        &block,
-        local_types,
-    ))
+    let body = lower_block_no_implicit_return_with_types(&block, local_types);
+    // The tuple transports values, not the source pattern's binding modes.
+    *local_types = length_pattern_locals(&local.pat, local_types);
+    Some(body)
 }
 
 fn lower_block_inner_with_types_go(
@@ -4093,10 +4909,7 @@ fn lower_block_inner_with_types_go(
                             out.push(Stmt::Propagate);
                         }
                         // A new binding must not inherit an earlier receiver type hint.
-                        for name in names {
-                            local_types.remove(&name);
-                            local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
-                        }
+                        *local_types = length_pattern_locals(&local.pat, local_types);
                         lower_tuple_let_bindings(&local.pat, Expr::Ident(name), &mut out);
                         continue;
                     }
@@ -4109,7 +4922,14 @@ fn lower_block_inner_with_types_go(
                         );
                         continue;
                     }
-                    // Plain binding lowering follows after unsupported destructuring.
+                    // Unlike a named `_unused` binding, a wildcard does not take
+                    // ownership of an existing place.
+                    if matches!(local.pat, syn::Pat::Wild(_))
+                        && matches!(unparenthesized(&init.expr), syn::Expr::Path(_))
+                    {
+                        out.push(Stmt::Expr(lower_expr_with_types(&init.expr, local_types)));
+                        continue;
+                    }
                     let is_simple = pattern_name(&local.pat).is_some();
                     let name = if is_simple {
                         pattern_name(&local.pat).unwrap_or_else(|| "_pat".to_string())
@@ -4141,13 +4961,23 @@ fn lower_block_inner_with_types_go(
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
                         let value = lower_fallible_expr(&try_expr.expr, local_types);
-                        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                        local_types
+                            .insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                         out.push(Stmt::Let(name, typ, value));
                         out.push(Stmt::Propagate);
                         continue;
                     }
-                    let expr = lower_expr_with_types(&init.expr, local_types);
-                    let local_ty = local_decl_type(&local.pat, local_types).or_else(|| {
+                    let declared = local_decl_type(&local.pat, local_types);
+                    let expr = if let Some(typ) = &declared
+                        && stored_results::payloads(typ).is_some()
+                    {
+                        let mut value = stored_results::argument(&init.expr, local_types);
+                        stored_results::materialize(&mut value, typ);
+                        value
+                    } else {
+                        lower_expr_with_types(&init.expr, local_types)
+                    };
+                    let local_ty = declared.or_else(|| {
                         matches!(
                             &expr,
                             Expr::Call { callee, .. }
@@ -4167,7 +4997,8 @@ fn lower_block_inner_with_types_go(
                     {
                         local_types.insert(name.clone(), type_to_string(typ));
                     }
-                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
+                    let expr = vector_borrows::mark_local(&local.pat, local_ty.as_ref(), expr);
                     out.push(Stmt::Let(name, local_ty, expr));
                 } else if let syn::Pat::Type(typed) = &local.pat
                     && let syn::Pat::Ident(binding) = typed.pat.as_ref()
@@ -4178,8 +5009,19 @@ fn lower_block_inner_with_types_go(
                     let _length_shadows = LengthShadowScope::new(local_types);
                     let typ = map_type(&typed.ty);
                     local_types.insert(name.clone(), type_to_string(&typ));
-                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
-                    out.push(Stmt::Declare(name, typ));
+                    let mode = if binding.mutability.is_some() {
+                        "mut"
+                    } else {
+                        "late"
+                    };
+                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), mode.into());
+                    out.push(Stmt::Declare(name.clone(), typ));
+                    if binding.mutability.is_none() {
+                        out.push(Stmt::Expr(Expr::Unary {
+                            op: crate::core_ir::RUST_WRITE_ONCE.into(),
+                            expr: Box::new(Expr::Ident(name)),
+                        }));
+                    }
                 } else {
                     out.push(Stmt::Expr(Expr::Call {
                         callee: Box::new(Expr::Ident(
@@ -4190,13 +5032,46 @@ fn lower_block_inner_with_types_go(
                 }
             }
             syn::Stmt::Expr(expr, semi) => {
-                if wrap_implicit_return && semi.is_none() && index + 1 == block.stmts.len() {
+                if semi.is_some()
+                    && let syn::Expr::MethodCall(call) = expr
+                    && let Some(copy) =
+                        assignment::byte_copy(call, &block.stmts[..index], local_types)
+                {
+                    out.push(Stmt::Expr(copy));
+                } else if wrap_implicit_return && semi.is_none() && index + 1 == block.stmts.len() {
                     lower_tail_expr_with_types(expr, &mut out, local_types);
+                } else if let syn::Expr::If(branch) = expr
+                    && let Some(mut inner) =
+                        assignment::branch_places(branch, &block.stmts[..index], local_types)
+                {
+                    lower_if_with_types(branch, false, &mut out, &mut inner);
                 } else {
                     lower_expr_stmt(expr, &mut out, local_types);
                 }
             }
             syn::Stmt::Macro(m) => {
+                if m.mac.path.is_ident("assert") && m.semi_token.is_some() {
+                    let presence = type_aliases::attrs_presence(&m.attrs);
+                    if presence == type_aliases::Presence::Inactive {
+                        continue;
+                    }
+                    if presence == type_aliases::Presence::Active
+                        && type_aliases::current().is_some_and(|frame| frame.standard_macro("assert"))
+                        && let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                        && args.len() == 1
+                    {
+                        out.push(Stmt::If {
+                            cond: lower_expr_with_types(&args[0], local_types),
+                            then_body: vec![],
+                            else_body: vec![Stmt::Expr(Expr::Call {
+                                callee: Box::new(Expr::Ident(crate::core_ir::COMPILER_UNREACHABLE.into())),
+                                args: vec![],
+                            })],
+                        });
+                        continue;
+                    }
+                }
                 let expr = syn::Expr::Macro(syn::ExprMacro {
                     attrs: vec![],
                     mac: m.mac.clone(),
@@ -4234,11 +5109,7 @@ fn all_paths_return(stmts: &[Stmt]) -> bool {
 fn stmt_ensures_return(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Return(_) | Stmt::Throw(_) => true,
-        Stmt::If {
-            cond: Expr::BoolLit(true),
-            then_body,
-            else_body,
-        } if else_body.is_empty() => all_paths_return(then_body),
+        Stmt::Expr(Expr::Block { body, .. }) => all_paths_return(body),
         Stmt::If {
             then_body,
             else_body,
@@ -4312,13 +5183,19 @@ fn lower_match_with_types(
     out: &mut Vec<Stmt>,
     local_types: &mut HashMap<String, String>,
 ) {
-    let scrutinee = lower_expr_with_types(&value.expr, local_types);
-    let arms = value
-        .arms
-        .iter()
-        .map(|arm| {
+    let position = if tail {
+        stored_results::Position::Tail
+    } else {
+        stored_results::Position::Statement
+    };
+    if let Some(expr) = stored_results::matched(value, local_types, position) {
+        out.push(Stmt::Expr(expr));
+        return;
+    }
+    let (scrutinee, arms) = enums::match_parts(value, local_types);
+    let arms = arms
+        .map(|(arm, pattern, mut inner)| {
             let mut body = Vec::new();
-            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
                 .guard
                 .as_ref()
@@ -4330,7 +5207,7 @@ fn lower_match_with_types(
             }
             MatchArm {
                 guard,
-                pattern: enums::pattern(&arm.pat),
+                pattern,
                 body,
             }
         })
@@ -4338,10 +5215,121 @@ fn lower_match_with_types(
     out.push(Stmt::Match { scrutinee, arms });
 }
 
+/// The RHS of each `&&` runs in the scope of every successful pattern to
+/// its left. A failed pattern never evaluates another scrutinee.
+fn lower_let_chain(
+    condition: &syn::Expr,
+    locals: &HashMap<String, String>,
+    success: impl FnOnce(&mut HashMap<String, String>) -> Expr,
+    failure: impl FnOnce() -> Expr,
+) -> Option<Expr> {
+    let mut head = condition;
+    let mut tests = Vec::new();
+    while let syn::Expr::Binary(binary) = head
+        && matches!(binary.op, syn::BinOp::And(_))
+    {
+        tests.push(binary.right.as_ref());
+        head = &binary.left;
+    }
+    if tests.is_empty() {
+        return None;
+    }
+    tests.push(head);
+    if !tests.iter().any(|test| matches!(test, syn::Expr::Let(_))) {
+        return None;
+    }
+    let mut inner = locals.clone();
+    let mut bound = HashSet::new();
+    let mut steps = Vec::with_capacity(tests.len());
+    for test in tests.into_iter().rev() {
+        if let syn::Expr::Let(binding) = test {
+            let scrutinee = lower_expr_with_types(&binding.expr, &mut inner);
+            let pattern = enums::pattern(&binding.pat);
+            crate::core_bindings::reserve_pattern(&pattern, &mut bound);
+            inner = match_locals(&binding.pat, &binding.expr, &inner);
+            steps.push((scrutinee, Some(pattern)));
+        } else {
+            steps.push((lower_expr_with_types(test, &mut inner), None));
+        }
+    }
+    let mut value = success(&mut inner);
+    let count = steps.len();
+    for (test, pattern) in steps.into_iter().rev() {
+        value = if let Some(pattern) = pattern {
+            Expr::MatchValue {
+                scrutinee: Box::new(test),
+                arms: vec![MatchValueArm {
+                    pattern,
+                    guard: None,
+                    value,
+                }],
+            }
+        } else {
+            Expr::Conditional {
+                cond: Box::new(test),
+                then_expr: Box::new(value),
+                else_expr: Box::new(Expr::UnitLit),
+            }
+        };
+    }
+    let fallback = failure();
+    if !matches!(fallback, Expr::BoolLit(_)) {
+        // Close over the pattern bindings before inserting the outer else.
+        // Its references must not see a same-named binding in the chain.
+        crate::core_bindings::normalize_initializer_with_references(
+            &mut value,
+            &bound,
+            &HashMap::new(),
+        );
+    }
+    let mut branch = &mut value;
+    for _ in 0..count {
+        branch = match branch {
+            Expr::MatchValue { arms, .. } => {
+                arms.push(MatchValueArm {
+                    pattern: "_".into(),
+                    guard: None,
+                    value: fallback.clone(),
+                });
+                &mut arms[0].value
+            }
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                **else_expr = fallback.clone();
+                then_expr
+            }
+            _ => unreachable!(),
+        };
+    }
+    Some(value)
+}
+
 /// The loop statement of a `while`. `while let Pat = Expr { ... }` loops
 /// while the value matches: every turn matches the value again and breaks
 /// when it does not, so a `continue` tests the value once more.
 fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, String>) -> Stmt {
+    if let Some(cond) = lower_let_chain(
+        &w.cond,
+        local_types,
+        |inner| Expr::Block {
+            body: lower_block_no_implicit_return_with_types(&w.body, inner),
+            result: Some(Box::new(Expr::BoolLit(true))),
+        },
+        || Expr::BoolLit(false),
+    ) {
+        return Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::If {
+                cond,
+                then_body: vec![],
+                else_body: vec![Stmt::Break],
+            }],
+        };
+    }
     if let syn::Expr::Let(expr_let) = &*w.cond {
         let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
         let body = lower_block_no_implicit_return_with_types(
@@ -4371,7 +5359,7 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
     Stmt::Loop {
         kind: LoopKind::While,
         cond: Some(lower_expr_with_types(&w.cond, local_types)),
-        body: lower_block_no_implicit_return_with_types(&w.body, local_types),
+        body: lower_block_no_implicit_return_with_types(&w.body, &mut local_types.clone()),
     }
 }
 
@@ -4381,6 +5369,36 @@ fn lower_if_with_types(
     out: &mut Vec<Stmt>,
     local_types: &mut HashMap<String, String>,
 ) {
+    if let Some(cond) = lower_let_chain(
+        &eif.cond,
+        local_types,
+        |inner| Expr::Block {
+            body: lower_block_inner_with_types(&eif.then_branch, tail, inner),
+            result: Some(Box::new(Expr::BoolLit(true))),
+        },
+        || Expr::BoolLit(false),
+    ) {
+        // Keep the else body outside the nested matches, even for long
+        // else-if ladders. Its code and its lexical scope occur only once.
+        let else_body = eif
+            .else_branch
+            .as_ref()
+            .map(|(_, branch)| lower_else_body_with_types(branch, local_types, tail))
+            .unwrap_or_default();
+        if tail {
+            // The success block already returns. Only a failed test falls
+            // through, so the enclosing block can see the final return.
+            out.push(Stmt::Expr(cond));
+            out.extend(else_body);
+        } else {
+            out.push(Stmt::If {
+                cond,
+                then_body: vec![],
+                else_body,
+            });
+        }
+        return;
+    }
     // Handle `if let` (condition is Expr::Let)
     if let syn::Expr::Let(expr_let) = &*eif.cond {
         if eif.else_branch.is_none()
@@ -4474,6 +5492,22 @@ fn lower_expr_stmt(
                 let binding = format!("#tuple-for-{}", out.len());
                 lower_tuple_let_bindings(&f.pat, Expr::Ident(binding.clone()), &mut prefix);
                 binding
+            } else if let syn::Pat::Reference(reference) = f.pat.as_ref()
+                && reference.mutability.is_none()
+                && let syn::Pat::Ident(item) = reference.pat.as_ref()
+                && item.by_ref.is_none()
+                && item.subpat.is_none()
+            {
+                let binding = format!("#shared-for-{}", out.len());
+                prefix.push(Stmt::Let(
+                    item.ident.to_string(),
+                    None,
+                    Expr::Unary {
+                        op: crate::typecheck::rust_integers::COPY_SHARED_ITEM.into(),
+                        expr: Box::new(Expr::Ident(binding.clone())),
+                    },
+                ));
+                binding
             } else {
                 match f.pat.as_ref() {
                     syn::Pat::Ident(pattern) => pattern.ident.to_string(),
@@ -4494,7 +5528,7 @@ fn lower_expr_stmt(
             out.push(Stmt::Loop {
                 kind: LoopKind::Infinite,
                 cond: None,
-                body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+                body: lower_block_no_implicit_return_with_types(&l.body, &mut local_types.clone()),
             });
         }
         syn::Expr::Match(value) => lower_match_with_types(value, false, out, local_types),
@@ -4522,6 +5556,23 @@ fn lower_return_expr(
         out.push(Stmt::Return(None));
         return;
     };
+    // `&mut local` borrows the binding itself, unlike `&mut *input`.
+    // Check before the scalar ABI erases that distinction.
+    if let syn::Expr::Reference(reference) = expr
+        && reference.mutability.is_some()
+        && local_types.contains_key(MUTABLE_RESULT)
+        && let syn::Expr::Path(path) = unparenthesized(&reference.expr)
+        && let Some(name) = path.path.get_ident()
+        && local_types.contains_key(&format!("{LENGTH_LOCAL}{name}"))
+    {
+        out.push(Stmt::Return(Some(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                "cannot return a mutable reference to local binding `{name}`"
+            ))
+            .symbol(),
+        ))));
+        return;
+    }
     if matches!(
         expr,
         syn::Expr::If(_)
@@ -4543,25 +5594,83 @@ fn lower_return_expr(
         out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
     };
-    if let syn::Expr::Path(path) = call.func.as_ref()
-        && type_aliases::enum_variant(&path.path).is_some()
+    if local_types.contains_key(NON_RESULT_RETURN)
+        || matches!(call.func.as_ref(), syn::Expr::Path(path) if type_aliases::enum_variant(&path.path).is_some())
     {
         out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
     }
     match (name.as_str(), call.args.len()) {
-        ("Ok", 1) => out.push(Stmt::Return(Some(lower_expr_with_types(
-            call.args.first().expect("one Ok argument"),
-            local_types,
-        )))),
+        ("Ok", 1) => {
+            let mut value = lower_expr_with_types(&call.args[0], local_types);
+            // Ok(f(view)) needs a success payload. Keep the call in value
+            // position so it cannot acquire the proof for forwarding f(view).
+            if let Expr::Call { args, .. } = &value
+                && args.iter().any(|arg| {
+                    matches!(
+                        option_try::method_args(arg, "as_deref"),
+                        Some([Expr::Ident(_)])
+                    )
+                })
+            {
+                out.push(Stmt::Let("#rust-ok-payload".into(), None, value));
+                value = Expr::Ident("#rust-ok-payload".into());
+            }
+            if local_types.contains_key(RESULT_RETURN) {
+                value = Expr::Unary {
+                    op: option_try::OK_RETURN.into(),
+                    expr: Box::new(value),
+                };
+            }
+            out.push(Stmt::Return(Some(value)));
+        }
         ("Err", 1) => {
-            out.push(Stmt::Throw(lower_expr_with_types(
-                call.args.first().expect("one Err argument"),
-                local_types,
-            )));
+            let input = &call.args[0];
+            let value = literal_string_error(input, local_types, "into")
+                .unwrap_or_else(|| lower_expr_with_types(input, local_types));
+            out.push(Stmt::Throw(value));
         }
         _ => out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types)))),
     }
+}
+
+fn literal_string_error(
+    source: &syn::Expr,
+    locals: &mut HashMap<String, String>,
+    method: &str,
+) -> Option<Expr> {
+    let syn::Expr::MethodCall(convert) = unparenthesized(source) else {
+        return None;
+    };
+    if convert.method != method
+        || !convert.args.is_empty()
+        || convert.turbofish.is_some()
+        || locals.get(RESULT_RETURN)?.as_str() != SOURCE_STRING
+        || !matches!(
+            unparenthesized(&convert.receiver),
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(text),
+                attrs,
+            }) if attrs.is_empty() && text.suffix().is_empty()
+        )
+    {
+        return None;
+    }
+    if !type_aliases::current()?.standard_conversion(method) {
+        return Some(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                if method == "into" {
+                    "cannot prove the standard Into conversion for a String error"
+                } else {
+                    "cannot prove the standard ToString conversion for a String error"
+                },
+            ),
+        ));
+    }
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(STRING_FROM.into())),
+        args: vec![lower_expr_with_types(&convert.receiver, locals)],
+    })
 }
 
 fn rust_path_name(expr: &syn::Expr) -> Option<String> {
@@ -4583,8 +5692,12 @@ fn lower_else_body_with_types(
     local_types: &mut HashMap<String, String>,
     tail: bool,
 ) -> Vec<Stmt> {
-    let mut out = Vec::new();
     let mut inner = local_types.clone();
+    // The branch already owns a scope, just like the then body.
+    if let syn::Expr::Block(block) = else_branch {
+        return lower_block_inner_with_types(&block.block, tail, &mut inner);
+    }
+    let mut out = Vec::new();
     if tail {
         lower_tail_expr_with_types(else_branch, &mut out, &mut inner);
     } else {
@@ -4621,7 +5734,7 @@ fn assign_lhs_name(lhs: &syn::Expr) -> Option<String> {
 fn local_decl_type(pat: &syn::Pat, locals: &HashMap<String, String>) -> Option<Typ> {
     let _length_shadows = LengthShadowScope::new(locals);
     match pat {
-        syn::Pat::Type(pt) => Some(map_type(&pt.ty)),
+        syn::Pat::Type(pt) => Some(binding_type(&pt.ty)),
         syn::Pat::Ident(_) => None,
         syn::Pat::Reference(r) => local_decl_type(&r.pat, locals),
         _ => None,
@@ -4632,30 +5745,29 @@ thread_local! {
     static EXPR_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+enum ExprPosition {
+    Value,
+    Callee,
+    Fallible,
+    SharedPlace,
+}
+
 fn lower_expr_with_types(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
-    lower_expr_in_position(expr, local_types, false, false)
+    lower_expr_in_position(expr, local_types, ExprPosition::Value)
 }
 
 fn lower_fallible_expr(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
-    lower_expr_in_position(expr, local_types, false, true)
+    lower_expr_in_position(expr, local_types, ExprPosition::Fallible)
 }
 
 fn lower_expr_in_position(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
-    call_target: bool,
-    fallible_result: bool,
+    position: ExprPosition,
 ) -> Expr {
     let _length_shadows = LengthShadowScope::new(local_types);
     // Transparent syntax wrappers do not consume structural recursion budget.
-    let mut expr = expr;
-    loop {
-        expr = match expr {
-            syn::Expr::Paren(value) => &value.expr,
-            syn::Expr::Group(value) => &value.expr,
-            _ => break,
-        };
-    }
+    let expr = unparenthesized(expr);
     let depth = EXPR_DEPTH.with(|d| {
         let n = d.get();
         d.set(n.saturating_add(1));
@@ -4668,9 +5780,134 @@ fn lower_expr_in_position(
             args: Vec::new(),
         };
     }
-    let out = lower_expr_with_types_inner(expr, local_types, call_target, fallible_result);
+    let out = lower_expr_with_types_inner(expr, local_types, position);
     EXPR_DEPTH.with(|d| d.set(depth));
     out
+}
+
+fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
+    loop {
+        source = match source {
+            syn::Expr::Paren(value) => &value.expr,
+            syn::Expr::Group(value) => &value.expr,
+            _ => return source,
+        };
+    }
+}
+
+fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Option<Expr> {
+    if !type_aliases::current().is_some_and(|frame| frame.standard_macro("format")) {
+        return Some(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                "Rust format! requires an unshadowed standard macro",
+            ),
+        ));
+    }
+    let mut args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .ok()?
+        .into_iter();
+    let syn::Expr::Lit(first) = args.next()? else {
+        return None;
+    };
+    let syn::Lit::Str(template) = first.lit else {
+        return None;
+    };
+    if !first.attrs.is_empty() || !template.suffix().is_empty() {
+        return None;
+    }
+    let template = template.value();
+    let mut rest = template.as_str();
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    let mut body = Vec::new();
+    let format_value = |value| Expr::Call {
+        callee: Box::new(Expr::Ident(FORMAT_VALUE.into())),
+        args: vec![value],
+    };
+    while let Some(at) = rest.find(['{', '}']) {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            text.push_str(&rest[..1]);
+            rest = &rest[2..];
+            continue;
+        }
+        let (field, tail) = rest.strip_prefix('{')?.split_once('}')?;
+        rest = tail;
+        let (field, width) = match field.split_once(':') {
+            None => (field, None),
+            Some((field, "x" | "0x")) => (field, Some(0)),
+            Some((field, spec)) => {
+                let digits = spec.strip_prefix('0')?.strip_suffix('x')?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (field, Some(digits.parse::<u16>().ok()?))
+            }
+        };
+        let value = if field.is_empty() {
+            let arg = args.next()?;
+            if matches!(arg, syn::Expr::Assign(_)) {
+                return None;
+            }
+            // Explicit arguments run once in source order, before any implicit
+            // capture, even when the capture appears first in the template.
+            let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
+            // A hex field reads the number itself, not its decimal text, so
+            // that argument is kept as it is.
+            if width.is_some() {
+                arg
+            } else {
+                let name = format!("{FORMAT_ARGUMENT}{}", body.len());
+                body.push(Stmt::Let(name.clone(), None, format_value(arg)));
+                Expr::Ident(name)
+            }
+        } else {
+            // Do not turn a format specifier, malformed brace, or expression
+            // into literal output. A capture names one lexical binding.
+            let ident = syn::parse_str::<syn::Ident>(field).ok()?;
+            if ident != field || field.starts_with("r#") {
+                return None;
+            }
+            if width.is_some() {
+                Expr::Ident(field.into())
+            } else {
+                format_value(Expr::Ident(field.into()))
+            }
+        };
+        // Even a single capture must produce fresh owned text.
+        if parts.is_empty() || !text.is_empty() {
+            parts.push(Expr::StringLit(std::mem::take(&mut text)));
+        }
+        parts.push(match width {
+            None => value,
+            // Lowercase hex needs the number itself, not its decimal text.
+            Some(width) => Expr::Call {
+                callee: Box::new(Expr::Ident(FORMAT_HEX.into())),
+                args: vec![value, rust_integer_literal(width.into(), "usize")],
+            },
+        });
+    }
+    if args.next().is_some() {
+        return None;
+    }
+    text.push_str(rest);
+    if parts.is_empty() || !text.is_empty() {
+        parts.push(Expr::StringLit(text));
+    }
+    let result = parts.into_iter().reduce(|lhs, rhs| Expr::Call {
+        callee: Box::new(Expr::Ident("str-concat".into())),
+        args: vec![lhs, rhs],
+    })?;
+    Some(if body.is_empty() {
+        result
+    } else {
+        Expr::Block {
+            body,
+            result: Some(Box::new(result)),
+        }
+    })
 }
 
 /// Rust directly cast decimal literals retain target precision, including
@@ -4680,15 +5917,6 @@ fn direct_float_literal_cast(
     source: &syn::Expr,
     target: crate::core_ir::rust_floats::Kind,
 ) -> Option<Expr> {
-    fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
-        loop {
-            source = match source {
-                syn::Expr::Paren(value) => &value.expr,
-                syn::Expr::Group(value) => &value.expr,
-                _ => return source,
-            };
-        }
-    }
     let source = unparenthesized(source);
     let (source, negative) = match source {
         syn::Expr::Unary(value) if matches!(value.op, syn::UnOp::Neg(_)) => {
@@ -4720,9 +5948,10 @@ fn direct_float_literal_cast(
 fn lower_expr_with_types_inner(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
-    call_target: bool,
-    fallible_result: bool,
+    position: ExprPosition,
 ) -> Expr {
+    let call_target = matches!(position, ExprPosition::Callee);
+    let fallible_result = matches!(position, ExprPosition::Fallible);
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) if matches!(i.suffix(), "f32" | "f64") => {
@@ -4791,7 +6020,7 @@ fn lower_expr_with_types_inner(
             syn::Lit::Bool(b) => Expr::BoolLit(b.value),
             // Rust literals are borrowed str values, not owned String values.
             // Preserve that source identity until reference ABI erasure.
-            syn::Lit::Str(s) => Expr::Unary {
+            syn::Lit::Str(s) if l.attrs.is_empty() && s.suffix().is_empty() => Expr::Unary {
                 op: crate::core_ir::rust_references::SHARED_VALUE.into(),
                 expr: Box::new(Expr::StringLit(s.value())),
             },
@@ -4832,22 +6061,9 @@ fn lower_expr_with_types_inner(
                 && let Some(last) = scoped_path.segments.last()
                 && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
             {
-                let types = arguments.args.iter().map(|argument| match argument {
-                    syn::GenericArgument::Type(typ) => generic_argument_type(typ),
-                    _ => Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                        "explicit lifetime and const arguments require generic constraint resolution".into(),
-                    )),
-                }).collect::<Result<Vec<_>, _>>();
-                let types = match types {
-                    Ok(types) => types,
-                    Err(failure) => return Expr::Ident(failure.symbol()),
-                };
                 let mut owner = scoped_path.clone();
                 owner.segments.last_mut().unwrap().arguments = syn::PathArguments::None;
-                return Expr::Unary {
-                    op: crate::core_ir::rust_generics::arguments(&types),
-                    expr: Box::new(Expr::Ident(compact_rust_tokens(&owner))),
-                };
+                return explicit_generic_target(compact_rust_tokens(&owner), arguments);
             }
             let path = compact_rust_tokens(&scoped_path);
             Expr::Ident(if let Some(receiver) = &p.qself {
@@ -4873,20 +6089,43 @@ fn lower_expr_with_types_inner(
                 }
             })
         }
-        syn::Expr::Reference(r) => Expr::Unary {
-            op: if r.mutability.is_some() {
-                crate::core_ir::rust_references::MUTABLE_VALUE
-            } else {
-                crate::core_ir::rust_references::SHARED_VALUE
+        syn::Expr::Reference(r) => {
+            // An explicit borrow must be legal before method resolution can
+            // coerce it to a shared receiver, e.g. `(&mut row).read()`.
+            if r.mutability.is_some()
+                && let syn::Expr::Path(path) = unparenthesized(&r.expr)
+                && path.qself.is_none()
+                && let Some(name) = path.path.get_ident()
+                && local_types
+                    .get(&format!("{LENGTH_LOCAL}{name}"))
+                    .is_some_and(|mode| mode != "mut")
+            {
+                return Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                        "cannot borrow immutable binding `{name}` as mutable"
+                    ))
+                    .symbol(),
+                );
             }
-            .into(),
-            // Preserve the existing place/spill preparation, independently of
-            // the source proof which must survive argument substitution.
-            expr: Box::new(Expr::Call {
-                callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
-                args: vec![lower_expr_with_types(&r.expr, local_types)],
-            }),
-        },
+            Expr::Unary {
+                op: if r.mutability.is_some() {
+                    crate::core_ir::rust_references::MUTABLE_VALUE
+                } else {
+                    crate::core_ir::rust_references::SHARED_VALUE
+                }
+                .into(),
+                // Preserve the existing place/spill preparation, independently of
+                // the source proof which must survive argument substitution.
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                    args: vec![if r.mutability.is_none() {
+                        lower_expr_in_position(&r.expr, local_types, ExprPosition::SharedPlace)
+                    } else {
+                        lower_expr_with_types(&r.expr, local_types)
+                    }],
+                }),
+            }
+        }
         syn::Expr::Paren(p) => lower_expr_with_types(&p.expr, local_types),
         syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => Expr::UnitLit,
         syn::Expr::Array(array) => crate::core_ir::rust_arrays::value(
@@ -4958,44 +6197,54 @@ fn lower_expr_with_types_inner(
                     args: vec![Expr::StringLit(String::new())],
                 })
         }
-        syn::Expr::Macro(mac) if mac.mac.path.is_ident("format") => {
-            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                .parse2(mac.mac.tokens.clone())
-                .ok()
-                .and_then(|items| {
-                    let mut items = items.into_iter();
-                    let syn::Expr::Lit(first) = items.next()? else {
-                        return None;
-                    };
-                    let syn::Lit::Str(template) = first.lit else {
-                        return None;
-                    };
-                    let template = template.value();
-                    let segments: Vec<_> = template.split("{}").collect();
-                    let args: Vec<_> = items.collect();
-                    if segments.len() != args.len() + 1 {
-                        return None;
-                    }
-                    let mut result = Expr::StringLit(segments[0].to_string());
-                    for (arg, suffix) in args.into_iter().zip(segments.into_iter().skip(1)) {
-                        result = Expr::Call {
-                            callee: Box::new(Expr::Ident("str-concat".to_string())),
-                            args: vec![result, lower_expr_with_types(&arg, local_types)],
-                        };
-                        if !suffix.is_empty() {
-                            result = Expr::Call {
-                                callee: Box::new(Expr::Ident("str-concat".to_string())),
-                                args: vec![result, Expr::StringLit(suffix.to_string())],
-                            };
-                        }
-                    }
-                    Some(result)
-                })
-                .unwrap_or_else(|| Expr::Ident(mac.to_token_stream().to_string()))
-        }
-        syn::Expr::Macro(mac) => opaque_macro_dependencies(&mac.mac, local_types),
+        syn::Expr::Macro(mac) if mac.mac.path.is_ident("format") => lower_format(
+            &mac.mac,
+            local_types,
+        )
+        .unwrap_or_else(|| {
+            Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a literal template with plain captures or {} arguments",
+                ),
+            )
+        }),
+        syn::Expr::Macro(mac) => lower_remaining_macro(&mac.mac, local_types),
         syn::Expr::Closure(closure) => {
+            if closure.asyncness.is_some() {
+                return Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                        "Rust async closure returns a future, not the body value",
+                    ),
+                );
+            }
+            // A callback can be folded even when its receiver is None. Resolve
+            // reference annotations before map_type erases their lifetimes.
+            if type_aliases::current().is_some() {
+                let input_types = closure.inputs.iter().filter_map(|input| match input {
+                    syn::Pat::Type(arg) => Some(arg.ty.as_ref()),
+                    _ => None,
+                });
+                let output = match &closure.output {
+                    syn::ReturnType::Type(_, ty) => Some(ty.as_ref()),
+                    syn::ReturnType::Default => None,
+                };
+                for ty in input_types.chain(output) {
+                    if let syn::Type::Reference(_) = ty
+                        && let Err(failure) = type_aliases::source_signature_type(ty)
+                    {
+                        return Expr::Ident(failure.symbol());
+                    }
+                }
+            }
             let mut closure_types = local_types.clone();
+            // A captured variable must already be initialized at capture.
+            for (key, mode) in &mut closure_types {
+                if key.starts_with(LENGTH_LOCAL) && mode == "late" {
+                    mode.clear();
+                }
+            }
+            closure_types.remove(NON_RESULT_RETURN);
+            closure_types.remove(RESULT_RETURN);
             let mut body = Vec::new();
             let params = closure
                 .inputs
@@ -5011,18 +6260,14 @@ fn lower_expr_with_types_inner(
                     let typ = local_decl_type(input, &closure_types)
                         .unwrap_or_else(|| Typ::Generic("_".to_string()));
                     closure_types.insert(name.clone(), type_to_string(&typ));
-                    closure_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    closure_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(input));
                     if !simple {
                         let mut names = HashSet::new();
                         if tuple_let_pattern(input)
                             && tuple_bindings_supported(input)
                             && tuple_let_names(input, &mut names)
                         {
-                            for name in names {
-                                closure_types.remove(&name);
-                                closure_types
-                                    .insert(format!("{LENGTH_LOCAL}{name}"), String::new());
-                            }
+                            closure_types = length_pattern_locals(input, &closure_types);
                             lower_tuple_let_bindings(input, Expr::Ident(name.clone()), &mut body);
                         } else {
                             unsupported_pattern_shadows(
@@ -5037,7 +6282,9 @@ fn lower_expr_with_types_inner(
                 })
                 .collect();
             body.extend(match closure.body.as_ref() {
-                syn::Expr::Block(block) => lower_block_with_types(&block.block, &mut closure_types),
+                syn::Expr::Block(block) => {
+                    lower_block_with_types(&block.block, &mut closure_types, None)
+                }
                 body => vec![Stmt::Return(Some(lower_expr_with_types(
                     body,
                     &mut closure_types,
@@ -5054,7 +6301,22 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let callee = lower_expr_in_position(&c.func, local_types, true, false);
+            let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
+            if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
+                return Expr::StringLit(String::new());
+            }
+            if c.args.len() != 1
+                && let Expr::Ident(name) = &mut callee
+                && name
+                    .strip_suffix("::from")
+                    .and_then(crate::core_ir::rust_integer_type_name)
+                    .is_some()
+            {
+                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "primitive From requires exactly one argument".into(),
+                )
+                .symbol();
+            }
             if !fallible_result
                 && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
             {
@@ -5063,7 +6325,7 @@ fn lower_expr_with_types_inner(
             let args: Vec<Expr> = c
                 .args
                 .iter()
-                .map(|a| lower_expr_with_types(a, local_types))
+                .map(|a| stored_results::argument(a, local_types))
                 .collect();
             if let Expr::Ident(name) = &callee {
                 let short = name.rsplit("::").next().unwrap_or(name);
@@ -5089,6 +6351,88 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if let Some(value) = integer_try::consumer(m, local_types, fallible_result) {
+                return value;
+            }
+            // Only a direct Result return supplies a target for `.into()`.
+            // `.to_string()` already fixes the closure's result before `?`.
+            if fallible_result
+                && m.method == "ok_or_else"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Closure(f) = unparenthesized(&m.args[0])
+                && f.asyncness.is_none()
+                && f.lifetimes.is_none()
+                && f.constness.is_none()
+                && f.inputs.is_empty()
+                && matches!(f.output, syn::ReturnType::Default)
+                && let Some((target, error)) = [
+                    ("into", option_try::INTO_ERROR),
+                    ("to_string", option_try::STRING_ERROR),
+                ]
+                .into_iter()
+                .find_map(|(method, target)| {
+                    literal_string_error(&f.body, local_types, method).map(|error| (target, error))
+                })
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(target.into())),
+                    args: vec![lower_expr_with_types(&m.receiver, local_types), error],
+                };
+            }
+            // Resolve the item in its lexical scope before lowering the
+            // receiver. A nominal type named String can provide its own from.
+            let map_item = if m.method == "map"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+            {
+                Some(item)
+            } else {
+                None
+            };
+            if let Some(item) = map_item
+                && item.qself.is_some()
+                && let Some(symbol) = type_aliases::resolve_str_callback(item)
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(option_try::MAP_TRAIT.into())),
+                    args: vec![
+                        lower_expr_with_types(&m.receiver, local_types),
+                        Expr::Ident(format!("{}{symbol}", option_try::STR_CALLBACK)),
+                    ],
+                };
+            }
+            if let Some(item) = map_item
+                && item.qself.is_none()
+                && item.path.segments.len() > 1
+                && let mut owner = item.path.clone()
+                && let Some(member) = owner.segments.pop()
+                && matches!(member.value().arguments, syn::PathArguments::None)
+                && !ambiguous_primitive_root(&owner)
+                && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
+                && let Ok(Some(typ)) = type_aliases::resolve_value_owner(&owner)
+            {
+                let method = member.value().ident.to_string();
+                let str_owner =
+                    matches!(&typ, Typ::Named(name) if name == crate::core_ir::source_types::STR);
+                let target = match method.as_str() {
+                    "trim" if str_owner => Some(option_try::MAP_TRIM),
+                    "from" if typ == Typ::String => Some(option_try::MAP_OWNED),
+                    "to_owned" | "to_string" if str_owner => Some(option_try::MAP_OWNED),
+                    _ => None,
+                };
+                if let Some(target) = target
+                    && (target == option_try::MAP_TRIM
+                        || type_aliases::current()
+                            .is_some_and(|frame| frame.standard_conversion(&method)))
+                {
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(target.into())),
+                        args: vec![lower_expr_with_types(&m.receiver, local_types)],
+                    };
+                }
+            }
             if let Some(call) = integer_parse::decimal_call(m, local_types)
                 .or_else(|| integer_parse::map_error(m, local_types))
             {
@@ -5098,12 +6442,159 @@ fn lower_expr_with_types_inner(
                     integer_parse::unmaterialized_result()
                 };
             }
+            if m.method == "ok" && m.args.is_empty() && m.turbofish.is_none() {
+                let receiver = unparenthesized(&m.receiver);
+                let candidate = match receiver {
+                    syn::Expr::Call(_) => Some(lower_fallible_expr(receiver, local_types)),
+                    syn::Expr::MethodCall(parse) => integer_parse::decimal_call(parse, local_types),
+                    _ => None,
+                };
+                if let Some(call) = candidate {
+                    if matches!(&call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == integer_parse::U64_PARSE))
+                    {
+                        return catch_result_call(
+                            call,
+                            &[],
+                            Typ::Named("#rust-integer-u64".into()),
+                            None,
+                        );
+                    }
+                    let name = match result_call_target(receiver, local_types) {
+                        Some(target) => format!("{RESULT_OK}{target}"),
+                        None => format!("{}ok", crate::core_ir::METHOD_PREFIX),
+                    };
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(name)),
+                        args: vec![call],
+                    };
+                }
+            }
+            if m.method == "iter" {
+                let receiver = match unparenthesized(&m.receiver) {
+                    syn::Expr::Reference(r) if r.mutability.is_none() => unparenthesized(&r.expr),
+                    other => other,
+                };
+                if let syn::Expr::Index(index) = receiver
+                    && matches!(unparenthesized(&index.index), syn::Expr::Range(_))
+                {
+                    if !m.args.is_empty() || m.turbofish.is_some() {
+                        return Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                "slice iter takes no arguments or type arguments".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                    return Expr::Unary {
+                        op: crate::core_ir::rust_references::ITER_SHARED.into(),
+                        expr: Box::new(lower_expr_in_position(
+                            receiver,
+                            local_types,
+                            ExprPosition::SharedPlace,
+                        )),
+                    };
+                }
+            }
             let mut args = Vec::with_capacity(m.args.len() + 1);
-            args.push(lower_expr_with_types(&m.receiver, local_types));
-            args.extend(m.args.iter().map(|a| lower_expr_with_types(a, local_types)));
-            let method_name = format!("{}{}", crate::core_ir::METHOD_PREFIX, m.method);
+            let pattern = m.method == "starts_with"
+                || m.method == "ends_with"
+                || m.method == "contains"
+                || m.method == "strip_prefix"
+                || m.method == "strip_suffix"
+                || m.method == "split_once"
+                || m.method == "rsplit_once";
+            let shared = m.method == "len"
+                || m.method == "is_empty"
+                || m.method == "join"
+                || m.method == "to_vec"
+                || m.method == "trim"
+                || m.method == "replace"
+                || pattern
+                || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
+            args.push(if shared {
+                lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
+            } else {
+                lower_expr_with_types(&m.receiver, local_types)
+            });
+            let character = |value: &syn::Expr| match unparenthesized(value) {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Char(ch),
+                    attrs,
+                }) if attrs.is_empty() && ch.suffix().is_empty() => {
+                    Some(Expr::StringLit(ch.value().to_string()))
+                }
+                _ => None,
+            };
+            let prefix = if pattern
+                && m.args.len() == 1
+                && let Some(text) = character(&m.args[0])
+            {
+                // Only a proven str receiver may consume the UTF-8 spelling.
+                args.push(text);
+                crate::core_ir::RUST_CHAR_PATTERN
+            } else if (m.method == "contains"
+                || m.method == "starts_with"
+                || m.method == "ends_with")
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Array(array) = unparenthesized(&m.args[0])
+                && array.attrs.is_empty()
+                && !array.elems.is_empty()
+                && let Some(choices) = array
+                    .elems
+                    .iter()
+                    .map(character)
+                    .collect::<Option<Vec<_>>>()
+            {
+                args.extend(choices);
+                crate::core_ir::RUST_CHAR_PATTERN
+            } else if m.method == "and_then"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+                && let Some(member) = item.path.segments.last()
+                && member.ident == "checked_neg"
+                && matches!(member.arguments, syn::PathArguments::None)
+                && let Some(kind) = integer_try::integer_owner(item)
+                && kind.starts_with('i')
+            {
+                // Preserve the lexical owner until the receiver's Option payload is known.
+                args.push(Expr::Ident(format!("#rust-integer-{kind}::checked_neg")));
+                crate::core_ir::METHOD_PREFIX
+            } else {
+                args.extend(
+                    m.args
+                        .iter()
+                        .map(|arg| lower_expr_with_types(arg, local_types)),
+                );
+                crate::core_ir::METHOD_PREFIX
+            };
+            let mut name = format!("{prefix}{}", m.method);
+            if prefix == crate::core_ir::METHOD_PREFIX
+                && let Some(root) = crate::core_opt::place_root(&args[0])
+                && local_types
+                    .get(&format!("{LENGTH_LOCAL}{root}"))
+                    .is_some_and(|mode| {
+                        // A mutable reference permits writes through the reference,
+                        // not reassignment of the parameter itself.
+                        mode == "mut" || mode == "mut-ref" && matches!(args[0], Expr::Field { .. })
+                    })
+            {
+                name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
+            }
+            // Rust accepts an empty turbofish and a late-bound lifetime on slice::iter.
+            let callee = match &m.turbofish {
+                Some(arguments)
+                    if arguments.args.iter().any(|arg| {
+                        m.method != "iter" || !matches!(arg, syn::GenericArgument::Lifetime(_))
+                    }) =>
+                {
+                    explicit_generic_target(name, arguments)
+                }
+                _ => Expr::Ident(name),
+            };
             Expr::Call {
-                callee: Box::new(Expr::Ident(method_name)),
+                callee: Box::new(callee),
                 args,
             }
         }
@@ -5166,15 +6657,41 @@ fn lower_expr_with_types_inner(
             },
         },
         syn::Expr::Index(index) => {
-            let base = lower_expr_with_types(&index.expr, local_types);
+            let base = lower_expr_in_position(&index.expr, local_types, ExprPosition::SharedPlace);
             let index_value = lower_expr_with_types(&index.index, local_types);
-            if matches!(&index_value, Expr::Call { callee, .. }
-                if matches!(callee.as_ref(), Expr::Ident(name)
-                    if matches!(name.as_str(), "range-exclusive" | "range-inclusive" | "range-from" | "range-to" | "range-to-inclusive" | "range-full")))
+            if let Expr::Call { callee, args } = &index_value
+                && let Expr::Ident(name) = callee.as_ref()
+                && matches!(
+                    name.as_str(),
+                    "range-exclusive"
+                        | "range-inclusive"
+                        | "range-from"
+                        | "range-to"
+                        | "range-to-inclusive"
+                        | "range-full"
+                )
             {
-                // Range indexing produces a borrowed view, not one element.
-                // Its offset/length and aliasing need an owned slice ABI before
-                // either type inference or native scalar indexing can use it.
+                if matches!(position, ExprPosition::SharedPlace) {
+                    use crate::core_ir::rust_arrays::{SLICE, SLICE_FROM, SLICE_INCLUSIVE};
+                    let target = match name.as_str() {
+                        "range-inclusive" | "range-to-inclusive" => SLICE_INCLUSIVE,
+                        "range-from" | "range-full" => SLICE_FROM,
+                        _ => SLICE,
+                    };
+                    let mut operands = vec![base];
+                    if matches!(
+                        name.as_str(),
+                        "range-to" | "range-to-inclusive" | "range-full"
+                    ) {
+                        operands.push(Expr::IntLit(0));
+                    }
+                    operands.extend_from_slice(args);
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(target.into())),
+                        args: operands,
+                    };
+                }
+                // Mutable borrows and unsized value transfers are not shared views.
                 Expr::Block {
                     // Retain source obligations in both operands even though
                     // the view itself cannot yet be executed.
@@ -5262,10 +6779,26 @@ fn lower_expr_with_types_inner(
         syn::Expr::Async(a) => Expr::Closure {
             params: vec![],
             ret: Typ::Generic("_".into()),
-            body: lower_block_with_types(&a.block, local_types),
+            body: lower_block_with_types(&a.block, &mut local_types.clone(), None),
             captures: vec![],
         },
         syn::Expr::If(eif) if !matches!(eif.cond.as_ref(), syn::Expr::Let(_)) => {
+            if let Some(value) = lower_let_chain(
+                &eif.cond,
+                local_types,
+                |inner| lower_block_value(&eif.then_branch, inner),
+                || {
+                    eif.else_branch
+                        .as_ref()
+                        .map(|(_, branch)| lower_match_arm_value(branch, local_types))
+                        .unwrap_or(Expr::Block {
+                            body: vec![],
+                            result: None,
+                        })
+                },
+            ) {
+                return value;
+            }
             Expr::Conditional {
                 cond: Box::new(lower_expr_with_types(&eif.cond, local_types)),
                 then_expr: Box::new(lower_block_value(&eif.then_branch, local_types)),
@@ -5361,24 +6894,25 @@ fn lower_expr_with_types_inner(
                 .map(|e| lower_expr_with_types(e, local_types))
                 .collect(),
         },
-        syn::Expr::Match(value) => Expr::MatchValue {
-            scrutinee: Box::new(lower_expr_with_types(&value.expr, local_types)),
-            arms: value
-                .arms
-                .iter()
-                .map(|arm| {
-                    let mut inner = match_locals(&arm.pat, &value.expr, local_types);
-                    MatchValueArm {
-                        pattern: enums::pattern(&arm.pat),
-                        guard: arm
-                            .guard
-                            .as_ref()
-                            .map(|(_, value)| lower_expr_with_types(value, &mut inner)),
-                        value: lower_match_arm_value(&arm.body, &inner),
+        syn::Expr::Match(value) => {
+            stored_results::matched(value, local_types, stored_results::Position::Value)
+                .unwrap_or_else(|| {
+                    let (scrutinee, arms) = enums::match_parts(value, local_types);
+                    Expr::MatchValue {
+                        scrutinee: Box::new(scrutinee),
+                        arms: arms
+                            .map(|(arm, pattern, mut inner)| MatchValueArm {
+                                pattern,
+                                guard: arm
+                                    .guard
+                                    .as_ref()
+                                    .map(|(_, value)| lower_expr_with_types(value, &mut inner)),
+                                value: lower_match_arm_value(&arm.body, &inner),
+                            })
+                            .collect(),
                     }
                 })
-                .collect(),
-        },
+        }
         syn::Expr::Group(g) => lower_expr_with_types(&g.expr, local_types),
         syn::Expr::Const(c) => Expr::Call {
             callee: Box::new(Expr::Ident(crate::core_ir::INLINE_CONST.into())),
@@ -5406,12 +6940,15 @@ fn lower_expr_with_types_inner(
                 },
             },
             cond: Some(lower_expr_with_types(&f.expr, local_types)),
-            body: lower_block_no_implicit_return_with_types(&f.body, local_types),
+            body: lower_block_no_implicit_return_with_types(
+                &f.body,
+                &mut length_pattern_locals(&f.pat, local_types),
+            ),
         }]),
         syn::Expr::Loop(l) => void_loop_expression(vec![Stmt::Loop {
             kind: LoopKind::Infinite,
             cond: None,
-            body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+            body: lower_block_no_implicit_return_with_types(&l.body, &mut local_types.clone()),
         }]),
         syn::Expr::Let(l) => lower_expr_with_types(&l.expr, local_types),
         syn::Expr::While(w) => void_loop_expression(vec![lower_while_with_types(w, local_types)]),
@@ -5653,7 +7190,13 @@ mod tests {
             }
         });
         assert_eq!(calls, ["shared::helper"]);
-        let isolated = parse_rust_source_unit(source, "module", Path::new("."), false).unwrap();
+        let isolated = lower_rust_file(
+            syn::parse_file(source).unwrap(),
+            "module",
+            Path::new("."),
+            false,
+        )
+        .unwrap();
         assert!(format!("{:?}", isolated.semantic).contains("crate::shared::helper"));
     }
 
@@ -6136,14 +7679,75 @@ fn main() -> Result<i64, i64> {
     }
 
     #[test]
+    fn vector_field_extension_distinguishes_parameter_and_pointee_mutability() {
+        for (parameter, writable) in [("&mut Compiler", true), ("&Compiler", false)] {
+            let sig: syn::Signature = syn::parse_str(&format!("fn emit(c: {parameter})")).unwrap();
+            let mut locals = signature_length_locals(&sig);
+            let expr = syn::parse_quote!(c.code.extend_from_slice(&[OP_NOT, OP_NOT]));
+            let Expr::Call { callee, .. } = lower_expr_with_types(&expr, &mut locals) else {
+                panic!("expected a method call");
+            };
+            let Expr::Ident(method) = *callee else {
+                panic!()
+            };
+            assert_eq!(
+                method.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE),
+                writable
+            );
+        }
+    }
+
+    #[test]
     fn lowers_simple_format_macro() {
-        let module = parse_rust_source("fn main() -> String { format!(\"{}:{}\", \"a\", \"b\") }")
-            .expect("parse format macro");
+        // The existing format contract binds explicit arguments in source order
+        // before reading captures. Check the entire block, not just its final call.
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro");
         let Decl::Function { body, .. } = &module.decls[0] else {
             panic!("main must be a function");
         };
-        assert!(
-            matches!(body.last(), Some(Stmt::Return(Some(Expr::Call { callee, .. }))) if matches!(callee.as_ref(), Expr::Ident(name) if name == "str-concat"))
+        let call = |name: &str, args| Expr::Call {
+            callee: Box::new(Expr::Ident(name.into())),
+            args,
+        };
+        let bind = |name: &str, text: &str| {
+            Stmt::Let(
+                name.into(),
+                None,
+                call(FORMAT_VALUE, vec![Expr::StringLit(text.into())]),
+            )
+        };
+        let concat = |a, b| call("str-concat", vec![a, b]);
+        let prefix = call(FORMAT_VALUE, vec![Expr::Ident("prefix".into())]);
+        let start = concat(Expr::StringLit(String::new()), prefix);
+        let first = concat(start, Expr::Ident("#format-arg-0".into()));
+        let separator = concat(first, Expr::StringLit(":".into()));
+        let result = concat(separator, Expr::Ident("#format-arg-1".into()));
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Block {
+                body: vec![bind("#format-arg-0", "a"), bind("#format-arg-1", "b")],
+                result: Some(Box::new(result)),
+            })))
+        );
+
+        // An unsupported width must not be discarded to produce plain text.
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{:4}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro with a width");
+        let Decl::Function { body, .. } = &module.decls[0] else {
+            panic!("main must be a function");
+        };
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a literal template with plain captures or {} arguments",
+                ),
+            ))))
         );
     }
 
@@ -6357,6 +7961,75 @@ fn main() -> i64 {
     }
 
     #[test]
+    fn string_constant_patterns_resolve_in_declaration_scope_and_never_bind() {
+        use crate::core_ir::MatchPattern;
+        let source = r#"
+            mod keys { pub const RIGHT: &'static str = "r\x7c\""; }
+            use keys::RIGHT as B;
+            const A: &str = "outside";
+            fn score(s: &str) -> i64 {
+                const A: &str = "left";
+                let n: i64;
+                match s { A | B => n = 2, "outside" => n = 5, other => n = 7 }
+                n
+            }
+        "#;
+        let module = parse_rust_source(source).unwrap();
+        crate::core_ir_verifier::check_definite_initialization(&module).unwrap();
+        let arms = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function { name, body, .. } if name == "score" => {
+                    body.iter().find_map(|stmt| match stmt {
+                        Stmt::Match { arms, .. } => Some(arms),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            arms.iter()
+                .map(|arm| MatchPattern::parse(&arm.pattern).unwrap())
+                .collect::<Vec<_>>(),
+            [
+                MatchPattern::StringPat("left".into()),
+                MatchPattern::StringPat("r|\"".into()),
+                MatchPattern::StringPat("outside".into()),
+                MatchPattern::IdentPat("other".into())
+            ]
+        );
+        let missing = parse_rust_source(&source.replace("other => n = 7", "_ => {}")).unwrap();
+        let error = crate::core_ir_verifier::check_definite_initialization(&missing).unwrap_err();
+        assert!(error.contains("before assignment"), "{error}");
+    }
+
+    #[test]
+    fn string_constant_patterns_refuse_unproven_values_instead_of_binding() {
+        for declarations in [
+            r#"const SOURCE: &str = "x"; const KEY: &str = SOURCE;"#,
+            r#"mod keys { type str = u32; pub const KEY: &str = "x"; } use keys::KEY;"#,
+            r#"mod keys { const HIDDEN: &str = "x"; } use keys::HIDDEN as KEY;"#,
+            r#"mod a { pub const KEY: &str = "x"; } mod b { pub const KEY: &str = "x"; } use a::*; use b::*;"#,
+        ] {
+            let source = format!(
+                "{declarations} fn score(s: &str) -> i64 {{
+                let n: i64; match s {{ KEY => n = 2, _ => n = 7 }} n
+            }}"
+            );
+            let module = parse_rust_source(&source).unwrap();
+            let errors = crate::core_ir_verifier::initialization_errors_by_function(&module.decls);
+            assert!(
+                errors
+                    .get("score")
+                    .is_some_and(|error| error.contains("match pattern")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn lowers_break_in_loop() {
         let module = parse_rust_source(
             r#"
@@ -6428,13 +8101,18 @@ fn main() {
         assert_eq!(
             arms[0].body[1],
             Stmt::Expr(Expr::Call {
-                callee: Box::new(Expr::Ident(format!(
-                    "{}parse",
-                    crate::core_ir::METHOD_PREFIX
-                ))),
+                callee: Box::new(Expr::Unary {
+                    op: crate::core_ir::rust_generics::arguments(&[Typ::Named(
+                        "#rust-integer-u64".into(),
+                    )]),
+                    expr: Box::new(Expr::Ident(format!(
+                        "{}parse",
+                        crate::core_ir::METHOD_PREFIX
+                    ))),
+                }),
                 args: vec![Expr::Ident("value".into())],
             }),
-            "the pattern binder must not inherit the outer String receiver hint"
+            "the inner receiver must keep its explicit type argument, not the outer String hint"
         );
     }
 
@@ -6649,7 +8327,22 @@ fn main() {
     #[test]
     fn vector_references_do_not_silently_copy_mutable_headers() {
         for source in [
-            "fn fill(items:&mut Vec<i64>){items.push(22);} fn main()->i64{let mut items=vec![20];fill(&mut items);if items.len()==2{items[0]+items[1]}else{0}}",
+            "fn fill(v:&mut Vec<i64>){v.push({v.push(1);21});} fn main()->i64{let mut v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];fill(&mut v);v[{v.push(1);0}]+v[1]}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn relay(v:&mut Vec<i64>){fill(&mut v);} fn main()->i64{let mut v=vec![20];relay(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn relay(v:&mut Vec<u8>){fill(v);} fn main()->i64{let mut v=vec![20u8];relay(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22u8);} fn main()->i64{let mut v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![1];let v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&v[0];fill(&mut v);*r}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let get=||v[0];fill(&mut v);get()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v:Vec<u8>=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let f=fill;fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&v;fill(&mut v);r.len()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let w=v;fill(&mut v);w.len()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&mut v;fill(r);42}",
+            "fn fill(a:&mut Vec<i64>,b:&mut Vec<i64>){a.push(22);} fn main()->i64{let mut v=vec![20];fill(&mut v,&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![true];fill(&mut v);42}",
             "fn read(items:&Vec<i64>)->i64{items.len()} fn main()->i64{let items=vec![42];read(&items)}",
             "fn main()->i64{let mut items=vec![20];let borrowed=&mut items;borrowed.push(22);if items.len()==2{42}else{0}}",
             "fn main()->i64{let mut items=vec![20];let borrowed=&items;items.push(22);if borrowed.len()==2{42}else{0}}",
@@ -6843,7 +8536,7 @@ fn main() {
         assert!(matches!(
             body.get(1),
             Some(Stmt::Expr(Expr::Call { callee, args }))
-                if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:extend")
+                if matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("extend"))
                     && matches!(args.as_slice(), [Expr::Ident(receiver), Expr::Call { callee, .. }]
                         if receiver == "values"
                             && matches!(callee.as_ref(), Expr::Ident(name) if name == "produced"))
@@ -8050,6 +9743,10 @@ mod primitive_constant_tests {
         for source in [
             "extern crate alloc as std;fn main()->u8{::std::primitive::u8::MAX}",
             "extern crate alloc as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as r#core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;use ::core::{primitive::u8};",
+            "extern crate self as r#core;use r#core::primitive::*;",
         ] {
             assert!(
                 parse_rust_source(source)
@@ -8509,7 +10206,7 @@ mod opaque_macro_dependency_tests {
                 panic!()
             };
             assert_eq!(
-                opaque_macro_dependencies(&mac.mac, &locals),
+                lower_remaining_macro(&mac.mac, &locals),
                 Expr::Call {
                     callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
                     args: expected
@@ -8571,7 +10268,7 @@ fn the_assembly_of_the_standard_library_names_its_inputs_and_outputs() {
         let syn::Expr::Macro(mac) = syn::parse_str(source).unwrap() else {
             panic!()
         };
-        let lowered = opaque_macro_dependencies(&mac.mac, &HashMap::new());
+        let lowered = lower_remaining_macro(&mac.mac, &HashMap::new());
         if reads.is_empty() && writes.is_empty() {
             assert!(
                 matches!(&lowered, Expr::Call { callee, .. } if is_unsupported(callee)),
@@ -8611,7 +10308,7 @@ fn the_assembly_of_the_standard_library_names_its_inputs_and_outputs() {
         let syn::Expr::Macro(mac) = syn::parse_str(source).unwrap() else {
             panic!()
         };
-        let lowered = opaque_macro_dependencies(&mac.mac, &HashMap::new());
+        let lowered = lower_remaining_macro(&mac.mac, &HashMap::new());
         assert!(
             matches!(&lowered, Expr::Call { callee, .. } if is_unsupported(callee)),
             "{source}: {lowered:?}"
@@ -8748,7 +10445,7 @@ mod ieee_primitive_path_tests {
         crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |value| {
             if let Expr::Call { callee, .. } = value
                 && let Expr::Ident(name) = callee.as_ref()
-                && crate::core_ir::rust_floats::bit_method(name).is_some()
+                && crate::core_ir::rust_floats::associated_method(name).is_some()
             {
                 names.push(name.clone());
             }
@@ -8765,7 +10462,7 @@ mod ieee_primitive_path_tests {
         let mut private = 0;
         crate::core_opt::map_decl_exprs_mut(&mut nominal.decls, &mut |value| {
             if let Expr::Ident(name) = value
-                && crate::core_ir::rust_floats::bit_method(name).is_some()
+                && crate::core_ir::rust_floats::associated_method(name).is_some()
             {
                 private += 1;
             }
@@ -8781,7 +10478,7 @@ mod ieee_primitive_path_tests {
         crate::core_opt::map_decl_exprs_mut(&mut shadowed.decls, &mut |value| {
             if let Expr::Ident(name) = value {
                 assert!(
-                    crate::core_ir::rust_floats::bit_method(name).is_none(),
+                    crate::core_ir::rust_floats::associated_method(name).is_none(),
                     "{name}"
                 );
                 original |= name == "core::primitive::f32::from_bits";
@@ -9102,6 +10799,7 @@ mod external_callable_nominal_identity_tests {
             for target in [CompileTarget::Jit, CompileTarget::Native] {
                 if target == CompileTarget::Native
                     && !crate::native_backend::native_subset_host_available()
+                    && !crate::native_emit::NativeLinkage::Executable.host_uses_x86_64_elf()
                 {
                     continue;
                 }

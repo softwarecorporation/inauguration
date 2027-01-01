@@ -371,6 +371,20 @@ fn emit_aarch64_macho_archive(
     }))
 }
 
+pub(crate) struct NativeArtifactStatus {
+    pub backend_level: &'static str,
+    pub runtime_level: &'static str,
+    pub reason_code: &'static str,
+    pub reason: &'static str,
+}
+
+pub(crate) const X86_64_LINUX_EXECUTABLE: NativeArtifactStatus = NativeArtifactStatus {
+    backend_level: "owned-native-subset-x86_64",
+    runtime_level: "linux-syscall-exit",
+    reason_code: "native-x86_64-linux-exit-subset",
+    reason: "inauguration lowers x86_64 Linux executable bodies with writable data, error storage and owned runtime imports",
+};
+
 fn emit_x86_64_elf_executable(
     request: &NativeObjectRequest<'_>,
 ) -> Result<NativeObjectArtifact, String> {
@@ -378,10 +392,10 @@ fn emit_x86_64_elf_executable(
     Ok(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-executable",
-        backend_level: "owned-native-subset-x86_64",
-        runtime_level: "linux-syscall-exit",
-        reason_code: "native-x86_64-linux-exit-subset",
-        reason: "inauguration lowers x86_64 Linux executable bodies with writable data, error storage and owned runtime imports",
+        backend_level: X86_64_LINUX_EXECUTABLE.backend_level,
+        runtime_level: X86_64_LINUX_EXECUTABLE.runtime_level,
+        reason_code: X86_64_LINUX_EXECUTABLE.reason_code,
+        reason: X86_64_LINUX_EXECUTABLE.reason,
         abi_manifest: None,
     })
 }

@@ -5,48 +5,47 @@ use std::cell::RefCell;
 use crate::core_ir::type_proofs::prefer_failure as prefer;
 
 impl Facts {
-    fn type_proof(&self, typ: &Typ, active: &mut HashSet<String>) -> Option<ResolutionFailure> {
+    fn type_proof(&self, typ: &Typ, visited: &mut HashSet<String>) -> Option<ResolutionFailure> {
         match typ {
             Typ::Generic(_) => None,
-            Typ::Array(item) | Typ::Vector(item) => self.type_proof(item, active),
+            Typ::Array(item) | Typ::Vector(item) => self.type_proof(item, visited),
             Typ::Named(name) => {
                 if let Some(proof) = type_proofs::decode(name) {
                     return Some(proof);
                 }
-                if !active.insert(name.clone()) {
+                // Every path contributes to the same minimum for this root. Shared
+                // subgraphs, including a reference and its runtime view, count once.
+                if !visited.insert(name.clone()) {
                     return None;
                 }
-                let result =
-                    if let Some(signature) = crate::core_ir::rust_callables::signature_of(typ) {
-                        let mut failure = None;
-                        signature.visit_types(&mut |child| {
-                            failure = prefer(failure.take(), self.type_proof(child, active));
-                        });
-                        failure
-                    } else if crate::core_ir::rust_callables::is_encoded(name) {
-                        Some(ResolutionFailure::Unsupported(
-                            "malformed Rust callable signature".into(),
-                        ))
-                    } else if let Some(array) = crate::core_ir::rust_arrays::decode(name) {
-                        self.type_proof(&array.element, active)
-                    } else if let Some(reference) = crate::core_ir::rust_references::decode(name) {
-                        prefer(
-                            self.type_proof(&reference.referent, active),
-                            self.type_proof(&reference.runtime, active),
-                        )
-                    } else if let Some(fields) = crate::core_ir::tuples::fields(name) {
-                        fields.iter().fold(None, |proof, (_, typ)| {
-                            prefer(proof, self.type_proof(typ, active))
-                        })
-                    } else if let Some(fields) = self.structs.get(name) {
-                        fields.iter().fold(None, |proof, (_, typ)| {
-                            prefer(proof, self.type_proof(typ, active))
-                        })
-                    } else {
-                        None
-                    };
-                active.remove(name);
-                result
+                if let Some(signature) = crate::core_ir::rust_callables::signature_of(typ) {
+                    let mut failure = None;
+                    signature.visit_types(&mut |child| {
+                        failure = prefer(failure.take(), self.type_proof(child, visited));
+                    });
+                    failure
+                } else if crate::core_ir::rust_callables::is_encoded(name) {
+                    Some(ResolutionFailure::Unsupported(
+                        "malformed Rust callable signature".into(),
+                    ))
+                } else if let Some(array) = crate::core_ir::rust_arrays::decode(name) {
+                    self.type_proof(&array.element, visited)
+                } else if let Some(reference) = crate::core_ir::rust_references::decode(name) {
+                    prefer(
+                        self.type_proof(&reference.referent, visited),
+                        self.type_proof(&reference.runtime, visited),
+                    )
+                } else if let Some(fields) = crate::core_ir::tuples::fields(name) {
+                    fields.iter().fold(None, |proof, (_, typ)| {
+                        prefer(proof, self.type_proof(typ, visited))
+                    })
+                } else if let Some(fields) = self.structs.get(name) {
+                    fields.iter().fold(None, |proof, (_, typ)| {
+                        prefer(proof, self.type_proof(typ, visited))
+                    })
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -58,6 +57,16 @@ impl TypeChecker {
     /// A normalized private view makes local shadows distinct from globals and
     /// call targets, without changing the input or adding expression markers.
     pub(crate) fn typed_proof_nodes(&self, decls: &[Decl]) -> HashMap<String, ResolutionFailure> {
+        self.typed_proof_nodes_with_sources(decls, |_, _| {})
+    }
+
+    /// Report each declaration's own failure before a stronger callee failure
+    /// can replace it. Callers that only need the final map keep no extra data.
+    pub(crate) fn typed_proof_nodes_with_sources(
+        &self,
+        decls: &[Decl],
+        mut source: impl FnMut(&str, &ResolutionFailure),
+    ) -> HashMap<String, ResolutionFailure> {
         if !type_proofs::present(decls) {
             return HashMap::new();
         }
@@ -73,20 +82,16 @@ impl TypeChecker {
         }
         let facts = self.collect_decl_facts(&view.decls);
         let mut view = view.decls;
-        let nodes: HashSet<_> = view
-            .iter()
-            .filter_map(|decl| match decl {
-                Decl::Function { name, .. } | Decl::Global { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut proofs = HashMap::new();
-        let mut edges = HashMap::new();
+        let nodes = crate::core_bindings::module_names(&view);
+        let mut direct = Vec::new();
+        let mut callers = HashMap::<&str, Vec<&str>>::new();
+        // Only a complete walk from a root is reusable. A recursive field
+        // can see a partial result while its enclosing type is still active.
+        let roots = RefCell::new(HashMap::<String, Option<ResolutionFailure>>::new());
         for decl in &mut view {
-            let name = match decl {
-                Decl::Function { name, .. } | Decl::Global { name, .. } => name.clone(),
-                _ => continue,
-            };
+            if !matches!(decl, Decl::Function { .. } | Decl::Global { .. }) {
+                continue;
+            }
             let result = RefCell::new(None);
             let references = RefCell::new(HashSet::new());
             // Consume the normalized view in-place: no second declaration or
@@ -94,7 +99,12 @@ impl TypeChecker {
             crate::core_bindings::rewrite_nominal_names_with_candidates(
                 std::slice::from_mut(decl),
                 &|name| {
-                    let proof = facts.type_proof(&Typ::Named(name.into()), &mut HashSet::new());
+                    let mut roots = roots.borrow_mut();
+                    let proof = roots.get(name).cloned().unwrap_or_else(|| {
+                        let proof = facts.type_proof(&Typ::Named(name.into()), &mut HashSet::new());
+                        roots.insert(name.into(), proof.clone());
+                        proof
+                    });
                     let previous = result.take();
                     *result.borrow_mut() = prefer(previous, proof);
                     None
@@ -102,38 +112,41 @@ impl TypeChecker {
                 &|name| {
                     let previous = result.take();
                     *result.borrow_mut() = prefer(previous, type_proofs::decode(name));
-                    if nodes.contains(name) {
-                        references.borrow_mut().insert(name.to_string());
+                    if let Some(target) = nodes.get(name) {
+                        references.borrow_mut().insert(target.as_str());
                     }
                     None
                 },
                 &|_| None,
             );
+            let (Decl::Function { name, .. } | Decl::Global { name, .. }) = decl else {
+                unreachable!()
+            };
             if let Some(proof) = result.into_inner() {
-                proofs.insert(name.clone(), proof);
+                source(name, &proof);
+                direct.push((proof, name.as_str()));
             }
-            edges.insert(name, references.into_inner());
+            for target in references.into_inner() {
+                callers.entry(target).or_default().push(name);
+            }
         }
-        // Propagate through callable and actual global-reference edges. This
-        // includes invalid locals in an initializer's helper without treating
-        // unrelated global declarations as roots. Recursive SCCs terminate.
-        loop {
-            let mut changes = Vec::new();
-            for (name, references) in &edges {
-                let mut proof = proofs.get(name).cloned();
-                for target in references {
-                    proof = prefer(proof, proofs.get(target).cloned());
+        // Finish the strongest diagnostic's entire reverse closure before
+        // considering a weaker one. Each caller is final on its first visit,
+        // even when a global initializer and its helpers form a cycle.
+        direct.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut proofs = HashMap::new();
+        let mut pending = Vec::new();
+        for (proof, origin) in direct {
+            pending.push(origin);
+            while let Some(name) = pending.pop() {
+                if proofs.contains_key(name) {
+                    continue;
                 }
-                if proof.as_ref() != proofs.get(name) {
-                    if let Some(proof) = proof {
-                        changes.push((name.clone(), proof));
-                    }
+                proofs.insert(name.to_owned(), proof.clone());
+                if let Some(dependents) = callers.remove(name) {
+                    pending.extend(dependents);
                 }
             }
-            if changes.is_empty() {
-                break;
-            }
-            proofs.extend(changes);
         }
         proofs
     }
@@ -145,11 +158,13 @@ impl TypeChecker {
         decls: &[Decl],
     ) -> HashMap<String, ResolutionFailure> {
         let mut proofs = self.typed_proof_nodes(decls);
-        proofs.retain(|name, _| {
-            !decls
-                .iter()
-                .any(|decl| matches!(decl, Decl::Global { name: global, .. } if global == name))
-        });
+        if !proofs.is_empty() {
+            for decl in decls {
+                if let Decl::Global { name, .. } = decl {
+                    proofs.remove(name);
+                }
+            }
+        }
         proofs
     }
 
@@ -157,12 +172,16 @@ impl TypeChecker {
     /// dependencies on other globals and callable bodies.
     pub(crate) fn typed_proof_globals(&self, decls: &[Decl]) -> HashMap<String, ResolutionFailure> {
         let mut proofs = self.typed_proof_nodes(decls);
-        proofs.retain(|name, _| {
-            decls
-                .iter()
-                .any(|decl| matches!(decl, Decl::Global { name: global, .. } if global == name))
-        });
-        proofs
+        if proofs.is_empty() {
+            return proofs;
+        }
+        decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Global { name, .. } => proofs.remove_entry(name),
+                _ => None,
+            })
+            .collect()
     }
 }
 #[cfg(test)]
@@ -180,6 +199,31 @@ mod tests {
     fn invalid() -> Typ {
         ResolutionFailure::Invalid("cycle".into()).typ()
     }
+    #[test]
+    fn recursive_fields_are_checked_again_as_independent_roots() {
+        let a = Typ::Named("A".into());
+        let b = Typ::Named("B".into());
+        let decls = [
+            Decl::Struct {
+                name: "A".into(),
+                fields: vec![("other".into(), b.clone()), ("bad".into(), invalid())],
+                type_params: vec![],
+            },
+            Decl::Struct {
+                name: "B".into(),
+                fields: vec![("back".into(), a.clone())],
+                type_params: vec![],
+            },
+            function("first", a, vec![]),
+            function("second", b.clone(), vec![]),
+            function("third", b, vec![]),
+        ];
+        let proofs = TypeChecker::new().typed_proof_functions(&decls);
+        for name in ["first", "second", "third"] {
+            assert!(proofs[name].is_invalid(), "{name}");
+        }
+    }
+
     #[test]
     fn recursive_proofs_follow_schemas_closures_and_real_globals_but_not_unrelated_roots() {
         let boxed = Typ::Named("Boxed".into());
@@ -352,7 +396,7 @@ mod ordering_and_guard_tests {
             function(
                 "z",
                 ResolutionFailure::Invalid("z failure".into()).typ(),
-                vec![],
+                vec![call("main")],
             ),
             function(
                 "a",
@@ -362,14 +406,13 @@ mod ordering_and_guard_tests {
             function(
                 "unsupported",
                 ResolutionFailure::Unsupported("0 unsupported".into()).typ(),
-                vec![],
+                vec![call("a")],
             ),
             function(
                 "main",
                 Typ::Int,
                 vec![
                     call("z"),
-                    call("a"),
                     call("unsupported"),
                     Stmt::Return(Some(Expr::IntLit(42))),
                 ],
@@ -387,10 +430,9 @@ mod ordering_and_guard_tests {
         }
         let second = TypeChecker::new().typed_proof_functions(&reversed);
         assert_eq!(first, second);
-        assert_eq!(
-            first["main"],
-            ResolutionFailure::Invalid("a failure".into())
-        );
+        for name in ["main", "z", "unsupported", "a"] {
+            assert_eq!(first[name], ResolutionFailure::Invalid("a failure".into()));
+        }
     }
     #[test]
     fn typed_block_only_in_statement_match_guard_is_not_skipped_by_presence_scan() {

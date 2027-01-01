@@ -1,18 +1,19 @@
-use super::{Facts, TypeChecker, resolved_closure_type};
+use super::{ClosureCalls, Facts, TypeChecker, resolved_closure_type};
 use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn infer(
     checker: &TypeChecker,
     module: &mut UnifiedModule,
-    closures: &HashMap<String, String>,
+    closures: &mut ClosureCalls,
 ) -> bool {
-    let generated: HashSet<_> = closures.values().cloned().collect();
+    let generated: HashSet<_> = closures.targets.values().cloned().collect();
     if generated.is_empty() {
         return false;
     }
     let mut facts = checker.collect_facts(module);
     facts.closures = closures.clone();
+    facts.closure_environments = proven_environments(module, &facts, &closures.targets);
     let globals: HashMap<_, _> = module
         .decls
         .iter()
@@ -52,14 +53,22 @@ pub(super) fn infer(
                 *params = inferred.clone();
             }
             if let Decl::Struct { name, fields, .. } = decl
-                && closures.contains_key(name)
+                && closures.targets.contains_key(name)
                 && let Some(inferred) = facts.structs.get(name)
             {
                 *fields = inferred.clone();
             }
         }
+        closures.inferred = facts.closures.inferred;
     }
     changed
+}
+
+// A carrier alone cannot establish a Rust numeric width for an inferred call.
+pub(super) fn source_scalar(typ: &Typ) -> bool {
+    matches!(typ, Typ::Bool)
+        || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+        || crate::core_ir::rust_floats::kind(typ).is_some()
 }
 
 /// The current record ABI supports immutable scalar capture snapshots only.
@@ -70,23 +79,22 @@ pub(super) fn proven_environments(
     closures: &HashMap<String, String>,
 ) -> HashSet<String> {
     fn scalar(typ: &Typ) -> bool {
-        matches!(typ, Typ::Int | Typ::Float | Typ::Bool)
-            || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
-            || crate::core_ir::rust_floats::kind(typ).is_some()
+        matches!(typ, Typ::Int | Typ::Float)
+            || source_scalar(typ)
             || crate::core_ir::rust_callables::signature_of(typ).is_some_and(|signature| {
                 signature.ordinary_rust_form()
                     && crate::core_ir::type_proofs::failure_in_type(typ).is_none()
             })
     }
-    fn borrowed(expr: &Expr) -> Option<&str> {
+    fn borrowed(expr: &Expr) -> Option<&Expr> {
         match expr {
             Expr::Unary { op, expr }
                 if crate::core_ir::rust_references::value_kind(op).is_some() =>
             {
-                crate::core_opt::place_root(expr)
+                Some(expr)
             }
             Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) => {
-                args.first().and_then(crate::core_opt::place_root)
+                args.first()
             }
             _ => None,
         }
@@ -129,7 +137,11 @@ pub(super) fn proven_environments(
             });
         }
         let Decl::Function {
-            name, params, body, ..
+            name,
+            params,
+            ret,
+            body,
+            ..
         } = decl
         else {
             continue;
@@ -139,42 +151,66 @@ pub(super) fn proven_environments(
             crate::core_opt::collect_assigned_names(stmt, &mut assigned);
         }
         let mut borrows = HashSet::new();
+        let mut has_borrow = false;
         for stmt in body.iter_mut() {
             crate::core_opt::map_stmt_exprs_mut(stmt, &mut |expr| {
-                if let Some(name) = borrowed(expr) {
-                    borrows.insert(name.to_owned());
+                if let Some(value) = borrowed(expr) {
+                    has_borrow = true;
+                    if let Some(name) = crate::core_opt::place_root(value) {
+                        borrows.insert(name.to_owned());
+                    }
                 }
             });
         }
         if let Some((receiver, _)) = params.first()
             && !assigned.contains(receiver)
             && !borrows.contains(receiver)
+            // Inference does not prove whether a local or temporary borrow escapes.
+            && !(has_borrow && facts.closures.inferred.contains(name))
         {
             readonly.insert(name.clone());
+        }
+        // Lifting forgets `move`. A function-scope binding outlives its local
+        // calls, and a scalar result cannot carry the closure out of the function.
+        let local_calls = !facts.closures.inferred.is_empty()
+            && (matches!(ret, Typ::Void | Typ::Int | Typ::Float) || source_scalar(ret));
+        let mut locals = HashSet::new();
+        if local_calls {
+            locals.extend(params.iter().map(|(name, _)| name.as_str()));
         }
         for stmt in body.iter_mut() {
             crate::core_opt::map_stmt_exprs_mut(stmt, &mut |expr| {
                 let Expr::StructInit { name, fields } = expr else {
                     return;
                 };
-                if !closures.contains_key(name) {
+                let Some(target) = closures.get(name) else {
                     return;
-                }
+                };
+                let inferred = facts.closures.inferred.contains(target);
                 seen.insert(name.clone());
                 let schema = facts.structs.get(name);
                 let mut field_names = HashSet::new();
                 let safe = schema.is_some_and(|schema| {
                     fields.len() == schema.len()
                         && fields.iter().all(|(field, value)| {
+                            let Expr::Ident(source) = value else {
+                                return false;
+                            };
                             field_names.insert(field)
                                 && schema.iter().any(|(name, _)| name == field)
-                                && matches!(value, Expr::Ident(source) if !assigned.contains(source) && !borrows.contains(source) && !globals.contains(source))
+                                && !assigned.contains(source)
+                                && !borrows.contains(source)
+                                && !globals.contains(source)
+                                && (!inferred || locals.contains(source.as_str()))
                         })
                 });
                 if !safe {
                     vetoed.insert(name.clone());
                 }
             });
+            if local_calls && let Stmt::Let(name, ..) = stmt {
+                locals.insert(name.as_str());
+            }
         }
     }
     candidates.retain(|schema| {
@@ -263,6 +299,17 @@ pub(super) fn argument_type(
         .filter(resolved_closure_type)
 }
 
+pub(super) fn captures<'a>(callee: &'a Expr, env: &'a HashMap<String, Typ>) -> Option<&'a str> {
+    match callee {
+        Expr::Ident(local) if !crate::core_ir::is_compiler_callee(local) => match env.get(local) {
+            Some(Typ::Named(name)) => Some(name),
+            _ => None,
+        },
+        Expr::StructInit { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
 fn expression_constraints(
     checker: &TypeChecker,
     expr: &Expr,
@@ -300,7 +347,7 @@ fn expression_constraints(
         expression_constraints(checker, child, facts, generated, env, changed)
     });
     if let Expr::StructInit { name, fields } = expr
-        && facts.closures.contains_key(name)
+        && facts.closures.targets.contains_key(name)
     {
         let actual: Vec<_> = fields
             .iter()
@@ -326,38 +373,40 @@ fn expression_constraints(
     let Expr::Call { callee, args } = expr else {
         return;
     };
-    let (target, skip) = match callee.as_ref() {
-        Expr::Ident(name) if generated.contains(name) => (name.clone(), 0),
+    let (target, skip, snapshot) = match callee.as_ref() {
+        Expr::Ident(name) if generated.contains(name) => (name, 0, false),
         callee => {
-            let captures = match callee {
-                Expr::Ident(local) => match env.get(local) {
-                    Some(Typ::Named(name)) => name,
-                    _ => return,
-                },
-                Expr::StructInit { name, fields } if fields.is_empty() => name,
-                _ => return,
+            let Some(captures) = captures(callee, env) else {
+                return;
             };
-            if !facts
-                .structs
-                .get(captures)
-                .is_some_and(|fields| fields.is_empty())
+            let Some(target) = facts.closures.targets.get(captures) else {
+                return;
+            };
+            let Some(fields) = facts.structs.get(captures) else {
+                return;
+            };
+            if !fields.is_empty()
+                && (!facts.closure_environments.contains(captures)
+                    || !fields.iter().all(|(_, typ)| source_scalar(typ)))
             {
                 return;
             }
-            let Some(target) = facts.closures.get(captures) else {
-                return;
-            };
-            (target.clone(), 1)
+            (target, 1, !fields.is_empty())
         }
     };
     let actual: Vec<_> = args
         .iter()
         .map(|arg| argument_type(checker, arg, facts, env))
         .collect();
-    let Some((params, _)) = facts.functions.get_mut(&target) else {
+    let Some((params, _)) = facts.functions.get_mut(target) else {
         return;
     };
-    if params.len() != args.len() + skip {
+    if params.len() != args.len() + skip
+        || (snapshot
+            && !actual
+                .iter()
+                .all(|typ| typ.as_ref().is_some_and(source_scalar)))
+    {
         return;
     }
     for ((_, expected), actual) in params.iter_mut().skip(skip).zip(actual) {
@@ -365,6 +414,9 @@ fn expression_constraints(
         if matches!(expected, Typ::Generic(name) if name == "_")
             && let Some(actual) = actual
         {
+            if snapshot {
+                facts.closures.inferred.insert(target.clone());
+            }
             *expected = actual;
             *changed = true;
         }
@@ -552,8 +604,11 @@ mod tests {
                 ],
             ),
         ]);
-        let closures = HashMap::from([("captures".into(), "closure".into())]);
-        assert!(infer(&TypeChecker::new(), &mut module, &closures));
+        let mut closures = ClosureCalls {
+            targets: HashMap::from([("captures".into(), "closure".into())]),
+            ..Default::default()
+        };
+        assert!(infer(&TypeChecker::new(), &mut module, &mut closures));
         let Decl::Struct { fields, .. } = &module.decls[0] else {
             panic!()
         };
@@ -562,7 +617,7 @@ mod tests {
             panic!()
         };
         assert_eq!(fields[0].1, Typ::Named("Any".into()));
-        assert!(!infer(&TypeChecker::new(), &mut module, &closures));
+        assert!(!infer(&TypeChecker::new(), &mut module, &mut closures));
     }
 
     #[test]

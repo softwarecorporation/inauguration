@@ -1,8 +1,68 @@
-//! Owned integer parsing, lowered through the normal Rust/Core IR pipeline.
+//! Owned string operations lowered through the normal Rust/Core IR pipeline.
 use super::*;
 
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
+pub(super) const USIZE_OPTION: &str = "#rust-parse-usize-option";
+pub(crate) const USIZE_TEXT: &str = "#rust-format-usize";
+pub(crate) const USIZE_HEX: &str = "#rust-format-usize-hex";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
+pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
+pub(crate) const REPLACE: &str = "#rust-str-replace";
+pub(crate) const FIRST_LINE: &str = "#rust-str-first-line";
+
+/// Recognize the direct chain only. Its receiver still needs a source type proof.
+pub(crate) fn first_line_source(expr: &mut Expr) -> Option<&mut Expr> {
+    let mut call = expr;
+    for method in ["next", "lines"] {
+        let Expr::Call { callee, args } = call else {
+            return None;
+        };
+        let Expr::Ident(name) = callee.as_ref() else {
+            return None;
+        };
+        if crate::core_ir::receiver_name(name) != Some(method) {
+            return None;
+        }
+        let [receiver] = args.as_mut_slice() else {
+            return None;
+        };
+        call = receiver;
+    }
+    Some(call)
+}
+
+/// A typed `?` binding or an `Option<usize>` return can supply the parse argument.
+pub(super) fn usize_source(expr: &mut Expr, inferred: bool) -> Option<&mut Expr> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(ok) = callee.as_ref() else {
+        return None;
+    };
+    if crate::core_ir::receiver_name(ok) != Some("ok") {
+        return None;
+    }
+    let [Expr::Call { callee, args }] = args.as_mut_slice() else {
+        return None;
+    };
+    let method = match callee.as_ref() {
+        Expr::Ident(name) if inferred => name,
+        Expr::Unary { op, expr }
+            if matches!(crate::core_ir::rust_generics::decode_arguments(op)?.as_slice(),
+                [Typ::Named(name)] if name == "#rust-integer-usize") =>
+        {
+            let Expr::Ident(name) = expr.as_ref() else {
+                return None;
+            };
+            name
+        }
+        _ => return None,
+    };
+    let [text] = args.as_mut_slice() else {
+        return None;
+    };
+    (crate::core_ir::receiver_name(method) == Some("parse")).then_some(text)
+}
 
 pub(super) fn unmaterialized_result() -> Expr {
     Expr::Ident(
@@ -15,16 +75,194 @@ pub(super) fn unmaterialized_result() -> Expr {
 
 pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
+    let mut parse_index = false;
+    let mut format_index = false;
+    let mut format_hex = false;
+    let mut split = false;
+    let mut replace = false;
+    let mut first_line = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
-        needed |= matches!(expr, Expr::Ident(name) if name == U64_PARSE);
+        first_line = first_line || first_line_source(expr).is_some();
+        if let Expr::Ident(name) = expr {
+            needed |= name == U64_PARSE;
+            parse_index |= name == USIZE_OPTION;
+            // The type checker can select the unsigned helper after this scan.
+            format_index |= name == USIZE_TEXT || name == FORMAT_VALUE;
+            format_hex |= name == FORMAT_HEX;
+            replace |= crate::core_ir::receiver_name(name) == Some("replace");
+            split |= matches!(
+                crate::core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+                Some("split_once" | "rsplit_once")
+            );
+        }
     });
+    if first_line {
+        add_helper(
+            module,
+            FIRST_LINE,
+            r#"
+        fn first_line(text: &str) -> Option<&str> {
+            if text.len() == 0 { return None; }
+            let mut end: usize = 0;
+            while end < text.len() {
+                if __in_str_byte(text, end) == 10 {
+                    if end > 0 && __in_str_byte(text, end-1) == 13 { end -= 1; }
+                    return Some(&text[..end]);
+                }
+                end += 1;
+            }
+            Some(text)
+        }
+        "#,
+        )?;
+    }
+    if split {
+        // Only a complete UTF-8 match proves that both slice boundaries are
+        // valid. Search one byte at a time to retain overlapping candidates.
+        add_helper(
+            module,
+            SPLIT_ONCE,
+            r#"
+        fn split<'a>(text: &'a str, pattern: &str, reverse: bool) -> Option<(&'a str, &'a str)> {
+            let width = pattern.len();
+            if width > text.len() { return None; }
+            let last = text.len() - width;
+            let mut offset: usize = 0;
+            while offset <= last {
+                let start = if reverse { last - offset } else { offset };
+                let mut i: usize = 0;
+                while i < width {
+                    if __in_str_byte(text, start+i) != __in_str_byte(pattern, i) { break; }
+                    i += 1;
+                }
+                if i == width { return Some((&text[..start], &text[start+width..])); }
+                offset += 1;
+            }
+            None
+        }
+        "#,
+        )?;
+    }
+    if replace {
+        // A nonempty match consumes its full width. Empty matches instead
+        // advance one Unicode scalar, including a final match at the end.
+        add_helper(
+            module,
+            REPLACE,
+            r#"
+        fn replace(text: &str, pattern: &str, replacement: &str) -> String {
+            let length = text.len();
+            let width = pattern.len();
+            if width > length || (width == 0 && replacement.len() == 0) {
+                return text.to_string();
+            }
+            let last = length - width;
+            let mut result = "".to_string();
+            let mut start: usize = 0;
+            let mut pos: usize = 0;
+            while pos <= last {
+                let mut i: usize = 0;
+                while i < width {
+                    if __in_str_byte(text, pos+i) != __in_str_byte(pattern, i) { break; }
+                    i += 1;
+                }
+                if i != width { pos += 1; continue; }
+                if start < pos { result = __in_str_concat(result, &text[start..pos]); }
+                if replacement.len() > 0 { result = __in_str_concat(result, replacement); }
+                pos += width;
+                start = pos;
+                if width == 0 {
+                    if pos == length { break; }
+                    pos += 1;
+                    while pos < length {
+                        let byte = __in_str_byte(text, pos);
+                        if byte < 128 || byte >= 192 { break; }
+                        pos += 1;
+                    }
+                }
+            }
+            if start < length { result = __in_str_concat(result, &text[start..]); }
+            result
+        }
+        "#,
+        )?;
+    }
+    if parse_index {
+        // Keep the target's usize bound even when the compiler runs on a wider host.
+        add_helper(
+            module,
+            USIZE_OPTION,
+            r#"
+        fn parse_index(text: &str) -> Option<usize> {
+            let length = text.len();
+            if length == 0 { return None; }
+            let mut i: usize = 0;
+            if __in_str_byte(text, 0) == 43 { i = 1; }
+            if i == length { return None; }
+            let mut value: usize = 0;
+            while i < length {
+                let byte = __in_str_byte(text, i);
+                if byte < 48 || byte > 57 { return None; }
+                let digit = (byte - 48) as usize;
+                if value > (usize::MAX - digit) / 10 { return None; }
+                value = value * 10 + digit;
+                i += 1;
+            }
+            Some(value)
+        }
+        "#,
+        )?;
+    }
+    if format_index {
+        // The native formatter is signed. For the high half, format the
+        // quotient (which fits) and append its one remaining decimal digit.
+        add_helper(
+            module,
+            USIZE_TEXT,
+            r#"
+        fn format_index(value: usize) -> String {
+            if value <= isize::MAX as usize { return __in_format_signed(value as isize); }
+            __in_str_concat(__in_format_signed((value / 10) as isize),
+                            __in_format_signed((value % 10) as isize))
+        }
+        "#,
+        )?;
+    }
+    if format_hex {
+        add_helper(
+            module,
+            USIZE_HEX,
+            r#"
+        fn format_hex(value: usize, width: usize) -> String {
+            let digits = "0123456789abcdef";
+            let mut result = "".to_string();
+            let mut remaining = value;
+            while remaining != 0 || result.len() == 0 {
+                let i = remaining % 16;
+                result = __in_str_concat(&digits[i..i+1], result);
+                remaining = remaining / 16;
+            }
+            if width <= result.len() { return result; }
+            let needed = width - result.len();
+            let mut zeros = "0".to_string();
+            while zeros.len() < needed { zeros = __in_str_concat(&zeros, &zeros); }
+            __in_str_concat(&zeros[..needed], result)
+        }
+        "#,
+        )?;
+    }
     if !needed {
         return Ok(());
     }
     // Keep the algorithm in owned code rather than importing rustc's Result or
     // ParseIntError layout. Errors use the existing fallible-call error slot;
     // they can be propagated or mapped without inventing a foreign ABI.
-    let mut helper = parse_rust_source(
+    // The callers still carry source types. Erasing the helper's `&str` here
+    // would make the type checker demand an owned String from those callers.
+    add_helper(
+        module,
+        U64_PARSE,
         r#"
         fn parse_u64(text: &str, radix: u32) -> Result<u64, i64> {
             if radix < 2 || radix > 36 { __in_parse_panic(); }
@@ -50,16 +288,22 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             Ok(value)
         }
         "#,
-    )?;
+    )
+}
+
+fn add_helper(module: &mut UnifiedModule, target: &str, source: &str) -> Result<(), String> {
+    let mut helper = parse_rust_artifact_source(source, target)?.semantic;
     for declaration in &mut helper.decls {
         if let Decl::Function { name, .. } = declaration {
-            *name = U64_PARSE.into();
+            *name = target.into();
         }
     }
     crate::core_opt::map_decl_exprs_mut(&mut helper.decls, &mut |expr| {
         if let Expr::Ident(name) = expr {
             match name.as_str() {
                 "__in_str_byte" => *name = STR_BYTE.into(),
+                "__in_str_concat" => *name = "str-concat".into(),
+                "__in_format_signed" => *name = "to-string".into(),
                 "__in_parse_panic" => *name = crate::core_ir::COMPILER_UNREACHABLE.into(),
                 _ => {}
             }

@@ -1,0 +1,1195 @@
+// A native .in compiler for the subset used in this file. Read one translation
+// unit on stdin and write Darwin arm64 assembly only after the whole unit checks.
+extern c fn calloc(count: Int, size: Int) -> Int;
+extern c fn read(fd: Int, data: Int, count: Int) -> Int;
+extern c fn write(fd: Int, data: Int, count: Int) -> Int;
+extern c fn exit(code: Int) -> void;
+extern c fn memcmp(a: Int, b: String, n: Int) -> Int;
+extern c fn bcmp(a: Int, b: Int, n: Int) -> Int;
+extern c fn memcpy(dst: Int, src: String, n: Int) -> Int;
+extern c fn memmove(dst: Int, src: Int, n: Int) -> Int;
+
+var output: Int = 0;
+var used: Int = 0;
+var token: Int = 0;
+var position: Int = 0;
+
+fn allocate(n: Int) -> Int {
+  let p = calloc(n, 1);
+  if p == 0 { exit(3); }
+  return p;
+}
+
+fn flush(fd: Int) -> void {
+  let sent = 0;
+  while sent < used {
+    let n = write(fd, output + sent, used - sent);
+    if n <= 0 { exit(3); }
+    sent = sent + n;
+  }
+}
+
+fn emit(text: String) -> void {
+  let n = str-len(text);
+  if used + n > 8388608 { fail("output limit"); }
+  // A String points to an eight-byte length followed by its UTF-8 bytes.
+  memcpy(output + used, text, n + 8);
+  memmove(output + used, output + used + 8, n);
+  used = used + n;
+}
+
+fn byte(c: Int) -> void {
+  if used >= 8388608 { fail("output limit"); }
+  store8(output + used, c);
+  used = used + 1;
+}
+
+fn number(n: Int) -> void {
+  if n < 0 {
+    byte(45);
+    if n <= -10 { number(0 - (n / 10)); }
+    byte(48 - (n % 10));
+    return;
+  }
+  if n >= 10 { number(n / 10); }
+  byte(48 + n % 10);
+}
+
+fn fail(message: String) -> void {
+  used = 0;
+  emit("native.in: byte ");
+  number(position);
+  emit(": ");
+  emit(message);
+  emit("\n");
+  flush(2);
+  exit(2);
+}
+
+fn letter(c: Int) -> Bool {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn digit(c: Int) -> Bool {
+  return c >= 48 && c <= 57;
+}
+
+fn name-start(c: Int) -> Bool {
+  return letter(c) || c == 95;
+}
+
+fn pair(a: Int, b: Int) -> Bool {
+  if b == 61 { return a == 33 || a == 60 || a == 61 || a == 62; }
+  if a == 45 && b == 62 { return true; }
+  return a == b && (a == 38 || a == 124 || a == 60 || a == 62 || a == 46);
+}
+
+fn escape(c: Int) -> Int {
+  if c == 110 { return 10; }
+  if c == 114 { return 13; }
+  if c == 116 { return 9; }
+  if c == 34 || c == 92 { return c; }
+  fail("unknown string escape");
+  return 0;
+}
+
+// Tokens carry source offset, kind, length and bytes. The cursor points at
+// the length so a spelling can be compared directly with a String literal.
+fn following(p: Int) -> Int {
+  return p + 24 + ((load64(p) + 7) / 8) * 8;
+}
+
+// Check even the bytes the lexer skips in comments. The first continuation
+// excludes overlong encodings, surrogates and values above U+10FFFF.
+fn validate-utf8(input: Int, size: Int) -> void {
+  let i = 0;
+  while i < size {
+    let lead = load8(input + i);
+    position = i;
+    i = i + 1;
+    if lead >= 128 {
+      if lead < 194 || lead > 244 { fail("invalid UTF-8"); }
+      let remaining = 1;
+      if lead >= 224 { remaining = 2; }
+      if lead >= 240 { remaining = 3; }
+      if i + remaining > size { fail("invalid UTF-8"); }
+      let low = 128;
+      let high = 191;
+      if lead == 224 { low = 160; }
+      if lead == 237 { high = 159; }
+      if lead == 240 { low = 144; }
+      if lead == 244 { high = 143; }
+      while remaining > 0 {
+        let c = load8(input + i);
+        if c < low || c > high { fail("invalid UTF-8"); }
+        low = 128;
+        high = 191;
+        i = i + 1;
+        remaining = remaining - 1;
+      }
+    }
+  }
+}
+
+fn lex(input: Int, size: Int) -> Int {
+  let first = allocate((size + 1) * 32) + 16;
+  let p = first;
+  let i = 0;
+  let grouped = 0;
+  let can-end = false;
+  while i < size {
+    position = i;
+    let c = load8(input + i);
+    let next = load8(input + i + 1);
+    // Closing braces already separate statements and may precede an else.
+    if c == 10 && grouped == 0 && can-end { c = 59; }
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      i = i + 1;
+    } else {
+      if c == 47 && next == 47 {
+        while i < size && load8(input + i) != 10 { i = i + 1; }
+      } else {
+        let kind = 4;
+        let length = 0;
+        i = i + 1;
+        if c == 34 {
+          kind = 3;
+          while i < size && load8(input + i) != 34 {
+            let ch = load8(input + i);
+            if ch == 92 {
+              i = i + 1;
+              ch = escape(load8(input + i));
+            }
+            store8(p + 8 + length, ch);
+            length = length + 1;
+            i = i + 1;
+          }
+          if i >= size { fail("unterminated string"); }
+          i = i + 1;
+        } else {
+          if name-start(c) {
+            kind = 1;
+            while name-start(load8(input + i)) || digit(load8(input + i)) || (load8(input + i) == 45 && load8(input + i + 1) != 61) {
+              i = i + 1;
+            }
+          } else {
+            if digit(c) {
+              kind = 2;
+              while digit(load8(input + i)) || letter(load8(input + i)) { i = i + 1; }
+            } else {
+              if pair(c, next) { i = i + 1; }
+            }
+          }
+          length = i - position;
+          if length == 1 { store8(p + 8, c); }
+          else { memmove(p + 8, input + position, length); }
+        }
+        if c == 40 || c == 91 { grouped += 1; }
+        if c == 41 || c == 93 { grouped -= 1; }
+        can-end = kind != 4 || c == 41 || c == 93;
+        store64(p - 16, position);
+        store64(p - 8, kind);
+        store64(p, length);
+        p = following(p);
+      }
+    }
+  }
+  store64(p - 16, size);
+  return first;
+}
+
+fn kind() -> Int {
+  return load64(token - 8);
+}
+
+fn advance() -> void {
+  if kind() == 0 { fail("unexpected end of file"); }
+  token = following(token);
+  position = load64(token - 16);
+}
+
+fn spelling(p: Int, text: String) -> Bool {
+  let n = str-len(text);
+  return load64(p) == n && memcmp(p, text, n + 8) == 0;
+}
+
+fn at(text: String) -> Bool {
+  return kind() != 3 && spelling(token, text);
+}
+
+fn take(text: String) -> Bool {
+  if !at(text) { return false; }
+  advance();
+  return true;
+}
+
+fn expect(text: String) -> void {
+  if !take(text) { fail(text); }
+}
+
+fn finish() -> void {
+  if !take(";") && !at("}") && kind() != 0 { fail("expected statement separator"); }
+}
+
+fn identifier() -> Int {
+  if kind() != 1 || at("true") || at("false") { fail("expected identifier"); }
+  let p = token;
+  advance();
+  return p;
+}
+
+fn integer(negative: Bool) -> Int {
+  if kind() != 2 { fail("expected integer"); }
+  let i = 0;
+  let base = 10;
+  if load64(token) >= 2 && load8(token + 8) == 48 {
+    let prefix = load8(token + 9) | 32;
+    if prefix == 120 { base = 16; }
+    if prefix == 111 { base = 8; }
+    if prefix == 98 { base = 2; }
+    if base != 10 { i = 2; }
+  }
+  if i == load64(token) { fail("missing integer digits"); }
+  // Accumulate below zero: the magnitude of Int::MIN does not fit in an Int.
+  let limit = -9223372036854775807;
+  if negative { limit -= 1; }
+  let cutoff = limit / base;
+  let last = 0 - (limit % base);
+  let n = 0;
+  while i < load64(token) {
+    let c = load8(token + 8 + i);
+    let d = c - 48;
+    if letter(c) { d = (c | 32) - 87; }
+    if d >= base { fail("invalid integer digit"); }
+    if n < cutoff || (n == cutoff && d > last) { fail("integer out of range"); }
+    n = n * base - d;
+    i += 1;
+  }
+  advance();
+  if negative { return n; }
+  return 0 - n;
+}
+
+// Type tags: 1 Int, 2 Bool, 3 String, 4 void, 5 [Int], 6 untyped [].
+fn value-type() -> Int {
+  if take("Int") { return 1; }
+  if take("Bool") { return 2; }
+  if take("String") { return 3; }
+  if take("[") { expect("Int"); expect("]"); return 5; }
+  fail("expected value type");
+  return 0;
+}
+
+fn check(actual: Int, expected: Int) -> void {
+  if actual == 6 && expected == 5 { return; }
+  if actual != expected { fail("type mismatch"); }
+}
+
+// Each declaration holds a name, kind (0 global, 1 function, 2 extern,
+// 3 leaf, 4 constant), result or constant value, arity, eight (name, type)
+// pairs and the body cursor.
+// Scan signatures first so calls can resolve in either source order.
+var declarations: Int = 0;
+var end-decls: Int = 0;
+var entry: Int = 0;
+var locals: Int = 0;
+var top: Int = 0;
+var register-count: Int = 0;
+var result-type: Int = 0;
+var labels: Int = 0;
+var depth: Int = 0;
+var break-label: Int = 0;
+var continue-label: Int = 0;
+
+fn fresh() -> Int {
+  labels = labels + 1;
+  return labels;
+}
+
+fn lookup(name: Int, begin: Int, end: Int, stride: Int) -> Int {
+  let p = end;
+  while p > begin {
+    p = p - stride;
+    let key = load64(p);
+    if load64(name) == load64(key) && bcmp(name + 8, key + 8, load64(key)) == 0 {
+      return p;
+    }
+  }
+  return 0;
+}
+
+fn global(name: Int) -> Int {
+  return lookup(name, declarations, end-decls, 168);
+}
+
+fn local(name: Int) -> Int {
+  return lookup(name, locals, top, 16);
+}
+
+fn bind-local(name: Int, typ: Int) -> void {
+  if top - locals >= 512 { fail("too many live locals"); }
+  store64(top, name);
+  store64(top + 8, typ);
+  top = top + 16;
+}
+
+fn named-symbol(p: Int, quoted: Bool) -> void {
+  if quoted { byte(34); }
+  byte(95);
+  let name = load64(p);
+  let i = 0;
+  while i < load64(name) {
+    let c = load8(name + 8 + i);
+    if !name-start(c) && !digit(c) && !(quoted && c == 45) { fail("invalid external name"); }
+    byte(c);
+    i = i + 1;
+  }
+  if quoted { byte(34); }
+}
+
+fn symbol(p: Int) -> void {
+  if p == entry {
+    emit("_main");
+  } else if load64(p + 8) == 2 {
+    named-symbol(p, false);
+  } else {
+    emit("Ldecl");
+    number((p - declarations) / 168);
+  }
+}
+
+fn memory-load(name: Int) -> Bool {
+  return spelling(name, "load8") || spelling(name, "load16") || spelling(name, "load32") || spelling(name, "load64");
+}
+
+fn builtin(name: Int) -> Bool {
+  return memory-load(name) || spelling(name, "store8") || spelling(name, "store16") || spelling(name, "store32") || spelling(name, "store64") || spelling(name, "str-len") || spelling(name, "print") || spelling(name, "array-len") || spelling(name, "array-repeat");
+}
+
+fn declare() -> void {
+  let category = 1;
+  if take("var") {
+    category = 0;
+  } else if take("const") {
+    category = 4;
+  } else {
+    if take("extern") {
+      expect("c");
+      category = 2;
+    }
+    expect("fn");
+  }
+  let name = identifier();
+  if global(name) != 0 || builtin(name) { fail("duplicate declaration"); }
+  let p = end-decls;
+  if p - declarations >= 168 * 512 { fail("too many declarations"); }
+  end-decls = p + 168;
+  store64(p, name);
+  store64(p + 8, category);
+  if spelling(name, "main") {
+    if category != 1 { fail("main must have a body"); }
+    entry = p;
+  }
+  if category == 0 || category == 4 {
+    if take(":") { expect("Int"); }
+    expect("=");
+    let value = integer(take("-"));
+    finish();
+    if category == 4 {
+      store64(p + 16, value);
+      return;
+    }
+    emit(".data\n.p2align 3\n");
+    symbol(p);
+    emit(": .quad ");
+    number(value);
+    emit("\n");
+    return;
+  }
+  expect("(");
+  let arity = 0;
+  if !at(")") {
+    let more = true;
+    while more {
+      if arity >= 8 { fail("too many parameters"); }
+      let param = identifier();
+      expect(":");
+      let slot = p + 32 + arity * 16;
+      if lookup(param, p + 32, slot, 16) != 0 { fail("duplicate parameter"); }
+      store64(slot, param);
+      if category == 2 && at("[") { fail("external array parameter"); }
+      store64(slot + 8, value-type());
+      arity = arity + 1;
+      more = take(",");
+    }
+  }
+  store64(p + 24, arity);
+  expect(")");
+  expect("->");
+  let typ = 4;
+  if !take("void") { typ = value-type(); }
+  store64(p + 16, typ);
+  if p == entry && (arity != 0 || (typ != 1 && typ != 2)) { fail("expected main() -> Int or Bool"); }
+  if category == 2 {
+    if typ == 5 { fail("external array result"); }
+    finish();
+    return;
+  }
+  store64(p + 160, token);
+  expect("{");
+  let nesting = 1;
+  let leaf = true;
+  while nesting > 0 {
+    // An array literal calls calloc even when no source call is visible.
+    if at("[") || (kind() == 1 && spelling(following(token), "(")) { leaf = false; }
+    if at("{") { nesting = nesting + 1; }
+    if at("}") { nesting = nesting - 1; }
+    advance();
+  }
+  if leaf { store64(p + 8, 3); }
+}
+
+fn indexed(prefix: String, n: Int, suffix: String) -> void {
+  emit(prefix);
+  number(n);
+  emit(suffix);
+}
+
+fn constant(n: Int) -> void {
+  if n < 0 && n >= -65536 {
+    indexed("movn x0, #", -1 - n, "\n");
+    return;
+  }
+  indexed("movz x0, #", n & 65535, "\n");
+  let shift = 16;
+  while shift < 64 {
+    let rest = n >> shift;
+    if rest == 0 { break; }
+    if (rest & 65535) != 0 {
+      indexed("movk x0, #", rest & 65535, ", lsl #");
+      number(shift);
+      emit("\n");
+    }
+    shift = shift + 16;
+  }
+}
+
+fn string-literal() -> void {
+  let id = fresh();
+  indexed(".section __TEXT,__const\n.p2align 3\nLstr", id, ": .quad ");
+  number(load64(token));
+  let i = 0;
+  while i < load64(token) {
+    if i % 16 == 0 { emit("\n.byte "); } else { emit(","); }
+    number(load8(token + 8 + i));
+    i = i + 1;
+  }
+  indexed("\n.text\nadrp x0, Lstr", id, "@PAGE\n");
+  indexed("add x0, x0, Lstr", id, "@PAGEOFF\n");
+  advance();
+}
+
+fn store-local(index: Int, source: Int) -> void {
+  if index < register-count {
+    indexed("mov x", 10 + index, ", x");
+    number(source);
+    emit("\n");
+  } else {
+    indexed("stur x", source, ", [x29, #-");
+    number((index + 1) * 8);
+    emit("]\n");
+  }
+}
+
+fn variable(name: Int, store: Bool) -> Int {
+  let slot = local(name);
+  if slot != 0 {
+    let index = (slot - locals) / 16;
+    if store { store-local(index, 0); }
+    else {
+      if index < register-count { indexed("mov x0, x", 10 + index, "\n"); }
+      else { indexed("ldur x0, [x29, #-", (index + 1) * 8, "]\n"); }
+    }
+    return load64(slot + 8);
+  }
+  let p = global(name);
+  if p != 0 && load64(p + 8) == 4 {
+    if store { fail("cannot assign to constant"); }
+    constant(load64(p + 16));
+    return 1;
+  }
+  if p == 0 || load64(p + 8) != 0 { fail("unknown variable"); }
+  emit("adrp x9, ");
+  symbol(p);
+  emit("@PAGE\n");
+  if store { emit("str"); } else { emit("ldr"); }
+  emit(" x0, [x9, ");
+  symbol(p);
+  emit("@PAGEOFF]\n");
+  return 1;
+}
+
+// An array is a pointer to its length followed by writable words. The
+// allocation outlives the declaring frame, including through aliases.
+fn array(count: Int, repeat: Bool) -> void {
+  if count > 4096 { fail("array size limit"); }
+  constant(count + 1);
+  emit("mov x1, #8\nbl _calloc\ncbnz x0, 1f\nmov x0, #3\nbl _exit\n1:\n");
+  indexed("mov x1, #", count, "\nstr x1, [x0]\n");
+  if repeat { emit("ldr x2, [sp], #16\n"); }
+  if count > 0 {
+    // The last element evaluated belongs in the last slot.
+    emit("1:\n");
+    if !repeat { emit("ldr x2, [sp], #16\n"); }
+    emit("str x2, [x0, x1, lsl #3]\nsubs x1, x1, #1\nb.ne 1b\n");
+  }
+}
+
+fn intrinsic(name: Int) -> Int {
+  if spelling(name, "array-repeat") {
+    check(expression(1), 1);
+    emit("str x0, [sp, #-16]!\n");
+    expect(",");
+    let count = integer(false);
+    expect(")");
+    array(count, true);
+    return 5;
+  }
+  if spelling(name, "array-len") {
+    check(expression(1), 5);
+    expect(")");
+    emit("ldr x0, [x0]\n");
+    return 1;
+  }
+  if spelling(name, "str-len") || spelling(name, "print") {
+    check(expression(1), 3);
+    expect(")");
+    if spelling(name, "str-len") {
+      emit("ldr x0, [x0]\n");
+      return 1;
+    }
+    emit("ldr x2, [x0]\nadd x1, x0, #8\nmov x0, #1\nbl _write\n");
+    return 4;
+  }
+  check(expression(1), 1);
+  if memory-load(name) {
+    expect(")");
+    if spelling(name, "load8") { emit("ldrb w0, [x0]\n"); }
+    else if spelling(name, "load16") { emit("ldrh w0, [x0]\n"); }
+    else if spelling(name, "load32") { emit("ldr w0, [x0]\n"); }
+    else { emit("ldr x0, [x0]\n"); }
+    return 1;
+  }
+  expect(",");
+  emit("str x0, [sp, #-16]!\n");
+  check(expression(1), 1);
+  expect(")");
+  emit("ldr x1, [sp], #16\n");
+  if spelling(name, "store8") { emit("strb w0, [x1]\n"); }
+  else if spelling(name, "store16") { emit("strh w0, [x1]\n"); }
+  else if spelling(name, "store32") { emit("str w0, [x1]\n"); }
+  else { emit("str x0, [x1]\n"); }
+  return 4;
+}
+
+// Temporary pushes always use 16 bytes. Each argument runs once, left to
+// right, even when a later argument itself calls another function.
+fn call(name: Int) -> Int {
+  if local(name) != 0 { fail("local is not callable"); }
+  if builtin(name) { return intrinsic(name); }
+  let p = global(name);
+  if p == 0 || load64(p + 8) == 0 || load64(p + 8) == 4 { fail("unknown function"); }
+  let count = load64(p + 24);
+  let i = 0;
+  while i < count {
+    if i != 0 { expect(","); }
+    check(expression(1), load64(p + 40 + i * 16));
+    if i + 1 < count { emit("str x0, [sp, #-16]!\n"); }
+    i = i + 1;
+  }
+  expect(")");
+  if count > 1 {
+    i = count - 1;
+    indexed("mov x", i, ", x0\n");
+    while i > 0 {
+      i = i - 1;
+      indexed("ldr x", i, ", [sp], #16\n");
+    }
+  }
+  emit("bl ");
+  symbol(p);
+  emit("\n");
+  return load64(p + 16);
+}
+
+fn primary() -> Int {
+  if kind() == 2 {
+    constant(integer(false));
+    return 1;
+  }
+  if kind() == 3 {
+    string-literal();
+    return 3;
+  }
+  if take("[") {
+    let count = 0;
+    while !at("]") {
+      check(expression(1), 1);
+      emit("str x0, [sp, #-16]!\n");
+      count += 1;
+      if !take(",") { break; }
+    }
+    expect("]");
+    array(count, false);
+    if count == 0 { return 6; }
+    return 5;
+  }
+  if take("true") { constant(1); return 2; }
+  if take("false") { constant(0); return 2; }
+  if take("(") {
+    let typ = expression(1);
+    expect(")");
+    return typ;
+  }
+  if take("!") {
+    check(expression(11), 2);
+    emit("eor x0, x0, #1\n");
+    return 2;
+  }
+  if take("-") {
+    if kind() == 2 { constant(integer(true)); return 1; }
+    check(expression(11), 1);
+    emit("neg x0, x0\n");
+    return 1;
+  }
+  let name = identifier();
+  if take("(") { return call(name); }
+  return variable(name, false);
+}
+
+fn precedence(p: Int) -> Int {
+  if load64(p - 8) != 4 { return 0; }
+  if spelling(p, "||") { return 1; }
+  if spelling(p, "&&") { return 2; }
+  if spelling(p, "|") { return 3; }
+  if spelling(p, "^") { return 4; }
+  if spelling(p, "&") { return 5; }
+  if spelling(p, "==") || spelling(p, "!=") { return 6; }
+  if spelling(p, "<") || spelling(p, ">") || spelling(p, "<=") || spelling(p, ">=") { return 7; }
+  if spelling(p, "<<") || spelling(p, ">>") { return 8; }
+  if spelling(p, "+") || spelling(p, "-") { return 9; }
+  if spelling(p, "*") || spelling(p, "/") || spelling(p, "%") { return 10; }
+  return 0;
+}
+
+fn failure-return() -> void {
+  emit("mov x0, #1\n");
+  if result-type == 3 || result-type == 5 { emit("bl _exit\n"); } else { epilogue(); }
+  emit("1:\n");
+}
+
+fn array-index(typ: Int) -> void {
+  if typ != 5 && typ != 1 { fail("expected [Int] or Int address"); }
+  emit("str x0, [sp, #-16]!\n");
+  check(expression(1), 1);
+  expect("]");
+  emit("ldr x1, [sp], #16\n");
+}
+
+// An Int address points at word zero. Only [Int] has a length prefix.
+// Advance past it while checking both bounds with one unsigned comparison.
+fn array-place(typ: Int) -> void {
+  if typ == 5 {
+    emit("ldr x2, [x1], #8\ncmp x0, x2\nb.lo 1f\n");
+    failure-return();
+  }
+  emit("add x0, x1, x0, lsl #3\n");
+}
+
+// For 2^k < d < 2^(k+1), ceil(2^(64+k) / d) has its top bit set.
+// Compute the remaining 63 bits by long division. Comparing r to d - r
+// avoids overflowing a signed word even when d is close to Int::MAX.
+fn reciprocal-low(d: Int, power: Int) -> Int {
+  let r = power - (d - power);
+  let m = 0;
+  let bits = 63;
+  while bits > 0 {
+    m = m + m;
+    if r >= d - r {
+      r = r - (d - r);
+      m = m + 1;
+    } else { r = r + r; }
+    bits = bits - 1;
+  }
+  return m + 1;
+}
+
+fn divide-constant(d: Int, remainder: Bool) -> void {
+  if d == 0 { failure-return(); return; }
+  if d == 1 {
+    if remainder { emit("mov x0, #0\n"); }
+    return;
+  }
+  let power = 1;
+  let shift = 0;
+  while power <= d - power {
+    power = power + power;
+    shift = shift + 1;
+  }
+  emit("mov x1, x0\n");
+  if power == d {
+    // Bias a negative dividend by d - 1 before rounding down.
+    emit("asr x2, x1, #63\n");
+    indexed("add x2, x1, x2, lsr #", 64 - shift, "\n");
+  } else {
+    constant(reciprocal-low(d, power));
+    // Signed multiply-high treats the reciprocal as negative. Adding x1
+    // restores its high bit's contribution before the final shift.
+    emit("orr x0, x0, #0x8000000000000000\nsmulh x2, x1, x0\nadd x2, x2, x1\n");
+  }
+  indexed("asr x2, x2, #", shift, "\n");
+  if power != d { emit("add x2, x2, x1, lsr #63\n"); }
+  if remainder {
+    constant(d);
+    emit("msub x0, x2, x0, x1\n");
+  } else { emit("mov x0, x2\n"); }
+}
+
+fn operands(left: Int, right: Int) -> void {
+  indexed(", x", left, ", x");
+  number(right);
+  byte(10);
+}
+
+fn emit-op(op: Int) -> void {
+  if spelling(op, "+") { emit("add"); }
+  else if spelling(op, "-") { emit("sub"); }
+  else if spelling(op, "*") { emit("mul"); }
+  else if spelling(op, "|") { emit("orr"); }
+  else if spelling(op, "^") { emit("eor"); }
+  else if spelling(op, "&") { emit("and"); }
+  else if spelling(op, "<<") { emit("lsl"); }
+  else if spelling(op, ">>") { emit("asr"); }
+  else { fail("unknown binary operator"); }
+}
+
+// Positive literals fit the logical-immediate encoding when the set bits
+// form one run. Leave other patterns and zero to the register form.
+fn immediate(rank: Int, value: Int) -> Bool {
+  if rank == 9 { return value <= 4095; }
+  if rank == 8 { return value < 64; }
+  if rank > 5 || value == 0 { return false; }
+  while (value & 1) == 0 { value = value >> 1; }
+  while (value & 1) == 1 { value = value >> 1; }
+  return value == 0;
+}
+
+// A computed RHS lands in x0 after saving the LHS in x1. A register
+// operand can instead be read in place, leaving the LHS in x0.
+fn binary(op: Int, right: Int) -> void {
+  let left = 0;
+  if right == 0 { left = 1; }
+  if spelling(op, "/") || spelling(op, "%") {
+    // ARM64 divides by zero without trapping. Match the seed's failure
+    // return, unwinding any pending expression temporaries with the frame.
+    indexed("cbnz x", right, ", 1f\n");
+    failure-return();
+    emit("sdiv");
+    if spelling(op, "%") {
+      emit(" x2");
+      operands(left, right);
+      emit("msub x0, x2");
+      operands(right, left);
+      return;
+    }
+  } else { emit-op(op); }
+  emit(" x0");
+  operands(left, right);
+}
+
+fn flags(yes: String, inverse: String, no: Int) -> void {
+  if no == 0 { emit("cset x0, "); emit(yes); emit("\n"); }
+  else { emit("b."); emit(inverse); indexed(" Lbranch", no, "\n"); }
+}
+
+fn compare(op: Int, no: Int) -> void {
+  if spelling(op, "==") { flags("eq", "ne", no); return; }
+  if spelling(op, "!=") { flags("ne", "eq", no); return; }
+  if spelling(op, "<") { flags("lt", "ge", no); return; }
+  if spelling(op, "<=") { flags("le", "gt", no); return; }
+  if spelling(op, ">") { flags("gt", "le", no); return; }
+  if spelling(op, ">=") { flags("ge", "lt", no); return; }
+  fail("unknown comparison");
+}
+
+// The right operand ends before any operator of equal or lower precedence.
+// Only a call or nested operation can overwrite x1 while reading it.
+fn leaf-operand(rank: Int) -> Bool {
+  if kind() != 1 && kind() != 2 { return false; }
+  let p = following(token);
+  return !spelling(p, "(") && !spelling(p, "[") && precedence(p) <= rank;
+}
+
+fn expression(minimum: Int) -> Int {
+  return parse-expression(minimum, 0);
+}
+
+// Only the last operation before a block may consume its false label.
+// Nested expressions and short-circuit paths still need a Boolean in x0.
+fn parse-expression(minimum: Int, no: Int) -> Int {
+  depth = depth + 1;
+  if depth > 96 { fail("nesting limit"); }
+  let typ = primary();
+  if take("[") {
+    array-index(typ);
+    array-place(typ);
+    emit("ldr x0, [x0]\n");
+    typ = 1;
+  }
+  let rank = precedence(token);
+  while rank >= minimum {
+    let op = token;
+    advance();
+    if rank <= 2 {
+      check(typ, 2);
+      let done = fresh();
+      if rank == 1 { emit("cbnz"); } else { emit("cbz"); }
+      indexed(" x0, Lbranch", done, "\n");
+      check(expression(rank + 1), 2);
+      indexed("Lbranch", done, ":\n");
+    } else {
+      if rank != 6 || typ != 2 { check(typ, 1); }
+      let leaf = leaf-operand(rank);
+      let comparison = rank == 6 || rank == 7;
+      if leaf && kind() == 2 && !comparison {
+        let value = integer(false);
+        if spelling(op, "/") || spelling(op, "%") {
+          divide-constant(value, spelling(op, "%"));
+        } else if immediate(rank, value) {
+          emit-op(op);
+          indexed(" x0, x0, #", value, "\n");
+        } else if value <= 65535 {
+          indexed("movz x1, #", value, "\n");
+          binary(op, 1);
+        } else {
+          emit("mov x1, x0\n");
+          constant(value);
+          binary(op, 0);
+        }
+      } else {
+        let right = 0;
+        if leaf && register-count > 0 && kind() == 1 {
+          let slot = local(token);
+          if slot != 0 && slot < locals + register-count * 16 {
+            check(load64(slot + 8), typ);
+            right = 10 + (slot - locals) / 16;
+            advance();
+          }
+        }
+        if right != 0 {
+          if comparison { indexed("cmp x0, x", right, "\n"); }
+        } else if comparison && leaf && kind() == 2 {
+          check(typ, 1);
+          let value = integer(false);
+          if value <= 4095 { indexed("cmp x0, #", value, "\n"); }
+          else { emit("mov x1, x0\n"); constant(value); emit("cmp x1, x0\n"); }
+        } else {
+          if leaf { emit("mov x1, x0\n"); }
+          else { emit("str x0, [sp, #-16]!\n"); }
+          check(expression(rank + 1), typ);
+          if !leaf { emit("ldr x1, [sp], #16\n"); }
+          if comparison { emit("cmp x1, x0\n"); }
+        }
+        if comparison {
+          if no != 0 && at("{") { compare(op, no); no = 0; }
+          else { compare(op, 0); }
+          typ = 2;
+        } else { binary(op, right); }
+      }
+    }
+    rank = precedence(token);
+  }
+  if no != 0 { indexed("cbz x0, Lbranch", no, "\n"); }
+  depth = depth - 1;
+  return typ;
+}
+
+fn epilogue() -> void {
+  emit("mov sp, x29\nldp x29, x30, [sp], #16\nret\n");
+}
+
+fn loop-body(again: Int, end: Int) -> void {
+  let outer-break = break-label;
+  let outer-continue = continue-label;
+  break-label = end;
+  continue-label = again;
+  block();
+  break-label = outer-break;
+  continue-label = outer-continue;
+}
+
+fn for-loop() -> void {
+  let name = identifier();
+  expect("in");
+  // Keep a private cursor and the original array or range bound, even if
+  // the body assigns to the source variable or the loop binding.
+  let source = expression(1);
+  let inclusive = false;
+  let bounded = false;
+  if source == 5 {
+    emit("stp xzr, x0, [sp, #-16]!\n");
+  } else {
+    check(source, 1);
+    expect("..");
+    emit("str x0, [sp, #-16]!\n");
+    inclusive = take("=");
+    bounded = !at("{");
+    if inclusive && !bounded { fail("missing range end"); }
+    if bounded {
+      check(expression(1), 1);
+      emit("str x0, [sp, #8]\n");
+    }
+  }
+  let start = fresh();
+  let step = fresh();
+  let end = fresh();
+  indexed("Lbranch", start, ":\nldr x0, [sp]\n");
+  if source == 5 {
+    emit("ldr x1, [sp, #8]\nldr x2, [x1]\ncmp x0, x2\n");
+    indexed("b.hs Lbranch", end, "\n");
+    emit("add x0, x1, x0, lsl #3\nldr x0, [x0, #8]\n");
+  }
+  if bounded {
+    emit("ldr x1, [sp, #8]\ncmp x0, x1\n");
+    if inclusive { emit("b.gt"); } else { emit("b.ge"); }
+    indexed(" Lbranch", end, "\n");
+  }
+  let base = top;
+  bind-local(name, 1);
+  variable(name, true);
+  loop-body(step, end);
+  top = base;
+  indexed("Lbranch", step, ":\nldr x0, [sp]\n");
+  if inclusive {
+    // Even a continue at Int::MAX must stop before incrementing.
+    indexed("ldr x1, [sp, #8]\ncmp x0, x1\nb.eq Lbranch", end, "\n");
+  }
+  indexed("add x0, x0, #1\nstr x0, [sp]\nb Lbranch", start, "\n");
+  indexed("Lbranch", end, ":\nadd sp, sp, #16\n");
+}
+
+// Each statement reports whether every path through it returns a value.
+fn statement() -> Bool {
+  if take("return") {
+    if result-type != 4 { check(expression(1), result-type); }
+    finish();
+    epilogue();
+    return true;
+  }
+  if take("let") || take("var") {
+    let name = identifier();
+    let annotation = 0;
+    if take(":") { annotation = value-type(); }
+    expect("=");
+    let typ = expression(1);
+    if typ == 4 { fail("void initializer"); }
+    if annotation != 0 { check(typ, annotation); typ = annotation; }
+    bind-local(name, typ);
+    variable(name, true);
+    finish();
+    return false;
+  }
+  if take("if") {
+    let no = fresh();
+    check(parse-expression(1, no), 2);
+    let yes-returns = block();
+    if take("else") {
+      let end = fresh();
+      if !yes-returns { indexed("b Lbranch", end, "\n"); }
+      indexed("Lbranch", no, ":\n");
+      let no-returns = false;
+      if at("if") {
+        depth += 1;
+        no-returns = statement();
+        depth -= 1;
+      } else { no-returns = block(); }
+      indexed("Lbranch", end, ":\n");
+      return yes-returns && no-returns;
+    }
+    indexed("Lbranch", no, ":\n");
+    return false;
+  }
+  if take("while") {
+    let start = fresh();
+    let end = fresh();
+    indexed("Lbranch", start, ":\n");
+    check(parse-expression(1, end), 2);
+    loop-body(start, end);
+    indexed("b Lbranch", start, "\n");
+    indexed("Lbranch", end, ":\n");
+    return false;
+  }
+  if take("for") { for-loop(); return false; }
+  if at("break") || at("continue") {
+    let target = break-label;
+    if at("continue") { target = continue-label; }
+    if target == 0 { fail("jump outside loop"); }
+    advance();
+    finish();
+    indexed("b Lbranch", target, "\n");
+    return false;
+  }
+  let name = identifier();
+  let base-type = 0;
+  if take("[") {
+    base-type = variable(name, false);
+    array-index(base-type);
+  }
+  let rank = precedence(token);
+  if rank >= 8 || (rank >= 3 && rank <= 5) {
+    let op = token;
+    advance();
+    if position != load64(op - 16) + load64(op) { fail("expected compound assignment"); }
+    expect("=");
+    let typ = 1;
+    if base-type != 0 {
+      // A compound update reads the checked place before any RHS effects.
+      array-place(base-type);
+      emit("str x0, [sp, #-16]!\nldr x0, [x0]\n");
+    } else { typ = variable(name, false); }
+    if typ != 2 || rank > 5 { check(typ, 1); }
+    emit("str x0, [sp, #-16]!\n");
+    check(expression(1), typ);
+    emit("ldr x1, [sp], #16\n");
+    binary(op, 0);
+    if base-type != 0 { emit("ldr x1, [sp], #16\nstr x0, [x1]\n"); }
+    else { variable(name, true); }
+    finish();
+    return false;
+  }
+  if base-type != 0 {
+    // A plain assignment evaluates its RHS even if the store will fail.
+    expect("=");
+    emit("stp x1, x0, [sp, #-16]!\n");
+    check(expression(1), 1);
+    emit("mov x3, x0\nldp x1, x0, [sp], #16\n");
+    array-place(base-type);
+    emit("str x3, [x0]\n");
+    finish();
+    return false;
+  }
+  if take("=") {
+    let typ = expression(1);
+    check(typ, variable(name, true));
+  } else {
+    expect("(");
+    call(name);
+  }
+  finish();
+  return false;
+}
+
+fn block() -> Bool {
+  expect("{");
+  depth = depth + 1;
+  if depth > 96 { fail("nesting limit"); }
+  let base = top;
+  let returns = false;
+  while !take("}") {
+    if !take(";") && statement() { returns = true; }
+  }
+  top = base;
+  depth = depth - 1;
+  return returns;
+}
+
+// A library exposes only the machine-word ABI. Keep the same local label
+// for internal calls; the quoted public name also accepts hyphens.
+fn export-word-function(p: Int) -> Bool {
+  let result = load64(p + 16);
+  if result != 1 && result != 4 { return false; }
+  let i = 0;
+  while i < load64(p + 24) {
+    if load64(p + 40 + i * 16) != 1 { return false; }
+    i += 1;
+  }
+  emit(".globl ");
+  named-symbol(p, true);
+  byte(10);
+  named-symbol(p, true);
+  emit(":\n");
+  return true;
+}
+
+fn function(p: Int) -> void {
+  token = load64(p + 160);
+  position = load64(token - 16);
+  top = locals;
+  // x10..x15 are caller-saved. The expression emitter uses x0..x9.
+  register-count = 0;
+  if load64(p + 8) == 3 { register-count = 6; }
+  result-type = load64(p + 16);
+  symbol(p);
+  emit(":\nstp x29, x30, [sp, #-16]!\nmov x29, sp\nsub sp, sp, #256\n");
+  let i = 0;
+  while i < load64(p + 24) {
+    let slot = p + 32 + i * 16;
+    bind-local(load64(slot), load64(slot + 8));
+    store-local(i, i);
+    i = i + 1;
+  }
+  if !block() {
+    if result-type != 4 { fail("missing return"); }
+    epilogue();
+  }
+}
+
+fn main() -> Int {
+  output = allocate(8388616);
+  let input = allocate(262146);
+  let size = 0;
+  let count = read(0, input, 262145);
+  while count > 0 {
+    size = size + count;
+    if size > 262144 { fail("source limit"); }
+    count = read(0, input + size, 262145 - size);
+  }
+  if count < 0 { fail("read failed"); }
+  validate-utf8(input, size);
+  token = lex(input, size);
+  position = load64(token - 16);
+  declarations = allocate(168 * 512);
+  end-decls = declarations;
+  locals = allocate(512);
+  let has-package = false;
+  let has-module = false;
+  while at("package") || at("module") {
+    if take("package") {
+      if has-package { fail("duplicate package"); }
+      has-package = true;
+    } else {
+      expect("module");
+      if has-module { fail("duplicate module"); }
+      has-module = true;
+    }
+    identifier();
+    while take(".") { identifier(); }
+    finish();
+  }
+  while kind() != 0 { declare(); }
+  if entry == 0 && !has-module { fail("missing main"); }
+  emit(".text\n.p2align 2\n");
+  if entry != 0 { emit(".globl _main\n"); }
+  let exported = false;
+  let p = declarations;
+  while p < end-decls {
+    if load64(p + 8) == 1 || load64(p + 8) == 3 {
+      if entry == 0 && export-word-function(p) { exported = true; }
+      function(p);
+    }
+    p = p + 168;
+  }
+  if entry == 0 && !exported { fail("module has no word exports"); }
+  flush(1);
+  return 0;
+}

@@ -41,27 +41,8 @@ if [[ $# -gt 0 ]]; then
 else
   while IFS= read -r f; do
     FIXTURES+=("$f")
-  done < <(find conformance -type f \( -name '*.in' -o -name '*.java' \) | sort)
+  done < <(find conformance -type f \( -name '*.in' -o -name '*.inx' -o -name '*.java' \) | sort)
 fi
-
-# Remove known-broken fixtures from the list
-FILTERED=()
-for f in "${FIXTURES[@]}"; do
-  rel="${f#$ROOT/}"
-  skip=0
-  # An empty skip list must not break the run: it is the goal state.
-  for skip_f in ${SKIP_FIXTURES[@]+"${SKIP_FIXTURES[@]}"}; do
-    if [[ "$rel" == "$skip_f" ]]; then
-      echo "  skipping known failure: $rel"
-      skip=1
-      break
-    fi
-  done
-  if [[ $skip -eq 0 ]]; then
-    FILTERED+=("$f")
-  fi
-done
-FIXTURES=("${FILTERED[@]}")
 
 results() { echo "$1" >> "${RESULTS_FILE:?}"; }
 
@@ -69,6 +50,13 @@ run_fixture() {
   local fixture="$1"
   local rel="${fixture#$ROOT/}"
   local failed=0
+  local skip_f
+  for skip_f in ${SKIP_FIXTURES[@]+"${SKIP_FIXTURES[@]}"}; do
+    if [[ "$rel" == "$skip_f" ]]; then
+      echo "  skipping known failure: $rel"
+      return 0
+    fi
+  done
 
   echo ""
   echo "${YELLOW}--- $rel ---${NC}"
@@ -249,7 +237,7 @@ trap 'rm -f "$RESULTS_FILE"' EXIT
 
 echo "=== inauguration conformance suite ==="
 
-for fixture in "${FIXTURES[@]}"; do
+for fixture in ${FIXTURES[@]+"${FIXTURES[@]}"}; do
   run_fixture "$fixture"
 done
 
