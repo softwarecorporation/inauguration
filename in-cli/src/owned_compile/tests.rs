@@ -5681,6 +5681,36 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_reads_proven_references_and_booleans() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn render(b:bool, other:&bool)->String{format!("{b}:{other}")}
+               fn main()->i64{let off=false;if render(true,&off)=="true:false" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn render(n:&usize,b:&u8)->String{format!("{n}:{:02x}",b)}
+               fn main()->i64{let n=42usize;let b=10u8;if render(&n,&b)=="42:0a" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn render(name:&&str)->String{format!("{name}")}
+               fn main()->i64{let s="ok";if render(&s)=="ok" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"struct Flag{value:bool} impl Flag{fn to_string(&self)->String{String::from("yes")}}
+               fn main()->i64{let x=Flag{value:true};let s=format!("{}",&x);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let b=true;let s=format!("{:x}",&b);42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (

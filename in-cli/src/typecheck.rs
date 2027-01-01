@@ -2840,12 +2840,32 @@ impl TypeChecker {
             }
             let hex = name == crate::compiler::rust_front::FORMAT_HEX;
             if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
+                // Formatting forwards through references. Use the same source
+                // proof as an explicit dereference, never the erased ABI type.
+                if let Some([Some(source), ..]) = resolved_arguments.as_deref_mut()
+                    && let Some(referent) = rust_references::view_read_type(source)
+                    && (core_ir::string_view(&referent)
+                        || referent == Typ::Bool
+                        || matches!(&referent, Typ::Named(n) if core_ir::rust_integer_type_name(n).is_some()))
+                {
+                    *source = referent;
+                    args[0] = Expr::Unary {
+                        op: rust_references::VIEW_READ.into(),
+                        expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                    };
+                }
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if !hex
                     && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
+                } else if !hex && matches!(resolved_arguments.as_deref(), Some([Some(Typ::Bool)])) {
+                    *expr = Expr::Conditional {
+                        cond: Box::new(args.remove(0)),
+                        then_expr: Box::new(Expr::StringLit("true".into())),
+                        else_expr: Box::new(Expr::StringLit("false".into())),
+                    };
                 } else if let Some([Some(Typ::Named(source)), rest @ ..]) =
                     resolved_arguments.as_deref()
                     && rest.len() == usize::from(hex)
