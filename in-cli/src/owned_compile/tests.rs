@@ -2493,6 +2493,20 @@ fn rust_box_as_ref_borrows_only_known_records() {
 }
 
 #[test]
+fn rust_format_index_keeps_cloned_pair_inference() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::collections::HashMap;
+           fn choose<T>(map: &HashMap<u8, u16>, a: T, b: T) -> i64 { 40 }
+           fn prepare(rows: &[(u8, u16)]) -> i64 {
+               let env: HashMap<_, _> = rows.iter().cloned().collect();
+               choose(&env, 7i64, 42i64)
+           }
+           fn main() -> i64 { let n = prepare(&[(1u8, 2u16)]); println!("{}", n); n + 2 }"#,
+    )]);
+}
+
+#[test]
 fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
     check_rust_execution_cases(&[
         (
@@ -5637,6 +5651,26 @@ fn rust_assert_checks_unsigned_multiples_without_duplicating_effects() {
             "macro_rules! assert {($e:expr)=>{}} mod child{pub fn run()->i64{assert!(true);42}}fn main()->i64{child::run()}",
         ),
     ]);
+}
+
+#[test]
+fn rust_format_index_keeps_qualified_str_callbacks() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"trait Labeled { fn label(&self) -> String { format!("x") } }
+           trait Alt { fn trim(&self)->&str; }
+           impl Alt for str { fn trim(&self)->&str { "wrong" } }
+           mod chosen {
+               pub trait Alt { fn trim(&self)->&str; }
+               impl Alt for str { fn trim(&self)->&str { "tag" } }
+           }
+           fn custom(x:Option<&str>)->i64 {
+               match x.map(<str as chosen::Alt>::trim) {
+                   Some(t)=>if t=="tag" {42} else {5}, None=>7
+               }
+           }
+           fn main()->i64 { custom(Some("  λπ\n")) }"#,
+    )]);
 }
 
 #[test]
