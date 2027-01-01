@@ -9,7 +9,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					div text-zinc-100 text-base font-semibold tracking-wider
 						"inauguration"
 					div text-xs text-zinc-500 mt-0.5
-						"ultrafast hybrid compile · hot reload · JIT"
+						"hybrid compile · hot reload · JIT"
 			nav header-links flex gap-4 text-xs
 				a href="./docs/in-language.html" no-underline text-zinc-400 hover:text-white transition-colors
 					"Docs"
@@ -26,9 +26,9 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 				p block text-blue-400 font-semibold tracking-widest text-xs uppercase mb-2
 					"THE STACK: INLANG + CREPUSCULARITY"
 				h1 block text-2xl sm:text-3xl font-semibold text-zinc-100 tracking-tight leading-snug mb-4
-					"Ultrafast compiler pipeline for OOP and systems languages"
+					"Native compiler pipeline for OOP and systems languages"
 				p text-zinc-400 leading-relaxed mb-6
-					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Experience sub-millisecond compile loops, live code injection, and seamless GUI integration using the "
+					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Use hot reload and live code injection with the "
 					span text-zinc-200 font-semibold
 						"inlang (.in)"
 					" systems language coupled with "
@@ -54,19 +54,43 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					span text-zinc-500
 						"# Run an .in script"
 					br
-					"$ in eval hello.in"
+					"$ env in execute hello.in"
 					br
 					br
 					span text-zinc-500
-						"# Run the test suite"
+						"# Test from an Inauguration checkout"
 					br
-					"$ in test"
+					"$ env in test"
 					br
 					br
 					span text-zinc-500
-						"# Update the compiler toolchain"
+						"# Reinstall the CLI from that checkout"
 					br
-					"$ in self-update"
+					"$ env in self-update"
+
+		section border-t border-zinc-800 pt-8
+			div text-zinc-100 font-semibold tracking-wider mb-4
+				"INSTALL v0.9.322"
+			p block text-zinc-400 leading-relaxed mb-4
+				"GitHub provides v0.9.322 binaries for macOS ARM64 and Linux x86_64. Homebrew builds the same tag with --locked. As of 2026-12-30, crates.io offers 0.9.11."
+			pre p-4 m-0 font-mono text-xs leading-relaxed text-zinc-400 whitespace-nowrap overflow-x-auto border border-zinc-800 rounded bg-zinc-900
+				"brew install softwarecorporation/tap/inauguration"
+				br
+				"env in --version"
+			p block text-zinc-400 leading-relaxed mt-4
+				"Linux Homebrew source installation and formula tests passed. The release checks did not verify macOS source installation. All 119 conformance cases passed on both release platforms; this is not a self-hosting compiler release."
+			ul text-zinc-400 leading-relaxed break-words
+				li
+					"In v0.9.322, self-hosting stops at the unresolved ToTokens constraint in compact_rust_tokens<syn::Path>. An entry-less jit-ir-only success report does not prove native compilation."
+				li
+					"In v0.9.322, compile --json can report success: false while exiting 0. Check JSON success and the fresh requested artifact; run the executable when execution matters."
+				li
+					"The v0.9.322 Linux x86_64 GNU binary requires glibc 2.34 symbols. It cannot load below glibc 2.34; that floor is not a guarantee of broad Linux compatibility and does not describe Homebrew source builds."
+			div flex gap-4 mt-4
+				a href="https://github.com/softwarecorporation/inauguration/releases/tag/v0.9.322" no-underline text-blue-400
+					"Release notes and binary checksums"
+				a href="./docs/changelog.html" no-underline text-blue-400
+					"Changelog and limitations"
 
 		# Tech Specs / Core Design Section (Density from crepuscularity docs)
 		section border-t border-zinc-800 pt-8 crepus-entrance crepus-e3
@@ -87,7 +111,12 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					div text-zinc-100 font-semibold text-xs mb-2 uppercase tracking-wide
 						"3. Native JIT Emitters"
 					p text-zinc-400 text-xs leading-relaxed m-0
-						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory, running JIT compiles in microseconds."
+						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory."
+
+		section id="benchmarks" border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
+			"BENCHMARK_TABLE"
+			a href="./docs/benchmarks/polyglot-compilers.html" inline-block mt-4 text-xs text-blue-400 hover:text-white transition-colors
+				"Full results and methodology →"
 
 		# Docs Directory
 		section border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
@@ -173,7 +202,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 								span name
 									"polyglot-compilers.md"
 								span desc
-									" — execution metrics across diverse tree-sitter parser targets"
+									" — compiler wall times, output checks and failed samples"
 							a doc-item href="./docs/benchmarks/self-host-vs-native.html"
 								span name
 									"self-host-vs-native.md"
