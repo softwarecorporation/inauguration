@@ -4410,7 +4410,10 @@ impl TypeChecker {
     ) {
         #[cfg(test)]
         TYPED_BODY_VISITS.with(|visits| visits.set(visits.get() + 1));
-        if !policy.destinations()
+        // Generic calls check source element identity before ordinary lowering.
+        // Collect constraints from later pushes and extensions first.
+        if policy == ResolvePolicy::RustGenericArguments
+            || !policy.destinations()
             || matches!(return_type, Some(Typ::Named(name))
                 if matches!(rust_options::payload(name), Some(Typ::Vector(_))))
         {
@@ -4504,7 +4507,13 @@ impl TypeChecker {
                             {
                                 *typ = Some(actual.clone());
                             }
-                            inferred
+                            // An empty constructor has no element to prove unit.
+                            // Keep the hole if no use constrained it yet.
+                            if matches!(expr, Expr::ArrayLit(items) if items.is_empty()) {
+                                typ.clone()
+                            } else {
+                                inferred
+                            }
                         } else if let (Some(expected), Some(actual)) = (typ.as_ref(), &inferred)
                             && let Some(failure) =
                                 rust_options::vector_payload_failure(expected, actual)

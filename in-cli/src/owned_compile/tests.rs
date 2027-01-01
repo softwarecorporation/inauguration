@@ -8775,6 +8775,7 @@ fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
 ))]
 fn rust_jit_executes_explicit_scalar_vector_constructors() {
     for text in [
+        "fn visit<T>(xs:Vec<i64>,_:T)->i64{xs[0]} fn main()->i64{let mut xs=Vec::new();xs.push(42i64);visit(xs,true)}",
         "fn v()->i64 { 20 } fn push(_items:Vec<i64>, _n:i64) {}
          fn fill(v:&mut Vec<i64>){v.push(v[0]+2);}
          fn main()->i64{let mut v=vec![v()];fill(&mut v);if v.len()==2{v[0]+v[1]}else{0}}",
