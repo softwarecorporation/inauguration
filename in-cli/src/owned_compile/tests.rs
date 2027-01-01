@@ -545,6 +545,14 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_followup_unused_replacement_root() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate alloc as core; #[derive(Clone)] struct S; impl Copy for S {}",
+    )
+    .unwrap();
+}
+
+#[test]
 fn rust_copy_cfg_unrelated_primitive_import() {
     crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; mod unrelated { pub mod primitive { pub struct T; } } use unrelated::primitive::T; pub fn f() { let _ = T; }").unwrap();
 }

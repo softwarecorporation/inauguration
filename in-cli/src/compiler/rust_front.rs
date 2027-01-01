@@ -930,12 +930,11 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                 check_name(alias)?;
                 let alias = alias.unraw();
                 let source = value.ident.unraw();
-                // A self alias has a known identity. Keep the folding guard if
-                // the source actually refers to its primitive namespace.
-                if (alias == "std" || alias == "core") && source != "std" && source != "core" {
-                    if source == "self" && !type_aliases::uses_primitive_namespace(items, &alias) {
-                        continue;
-                    }
+                if (alias == "std" || alias == "core")
+                    && source != "std"
+                    && source != "core"
+                    && type_aliases::uses_primitive_namespace(items, &alias)
+                {
                     return Err(format!(
                         "rust front: external primitive root `{alias}` requires crate identity resolution"
                     ));
