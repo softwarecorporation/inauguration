@@ -9,7 +9,9 @@ const FORMAT_ARGUMENT: &str = rust_front::FORMAT_ARGUMENT;
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Loan {
     source: String,
-    field: Option<String>,
+    // The fields between the source and the borrowed place. No field means
+    // the whole source.
+    fields: Vec<String>,
     holder: String,
     exclusive: bool,
 }
@@ -157,13 +159,15 @@ fn field_type(
     Some(typ.clone())
 }
 
-// Sibling fields are disjoint, but an index can alias any other index.
-fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
+// Sibling fields are disjoint, but an index can alias any other index, so an
+// index ends the path: it borrows everything inside the place it indexes.
+fn borrowed_place(expr: &Expr) -> Option<(&str, Vec<String>)> {
     match expr {
-        Expr::Ident(name) => Some((name, None)),
+        Expr::Ident(name) => Some((name, Vec::new())),
         Expr::Field { base, name } => {
-            let (root, field) = borrowed_place(base)?;
-            Some((root, field.or(Some(name))))
+            let (root, mut fields) = borrowed_place(base)?;
+            fields.push(name.clone());
+            Some((root, fields))
         }
         Expr::Unary { expr, .. } | Expr::Index { base: expr, .. } => borrowed_place(expr),
         Expr::Call { callee, args }
@@ -179,11 +183,13 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
-    fn access(&mut self, source: &str, field: Option<&str>, write: bool) {
+    fn access(&mut self, source: &str, fields: &[String], write: bool) {
         for loan in &self.flow.loans {
+            // Two places under one source conflict unless neither contains
+            // the other: a field and its sibling, or records in two fields.
             if loan.source == source
                 && (write || loan.exclusive)
-                && !matches!((field, loan.field.as_deref()), (Some(a), Some(b)) if a != b)
+                && !(fields.starts_with(&loan.fields[..]) || loan.fields.starts_with(fields))
             {
                 self.flow.unreadable.insert(loan.holder.clone());
             }
@@ -233,11 +239,11 @@ impl State<'_> {
                 && (typ.is_some_and(|t| consumes_value(t, facts))
                     || matches!(self.types.get(root), Some(Typ::Vector(_)))) =>
             {
-                self.access(root, field, false);
+                self.access(root, &field, false);
                 if let Some(dest) = dest {
                     self.flow.loans.insert(Loan {
                         source: root.into(),
-                        field: field.map(str::to_owned),
+                        fields: field,
                         holder: dest.into(),
                         exclusive: false,
                     });
@@ -249,7 +255,7 @@ impl State<'_> {
                     && (dest.is_some() || typ.is_none_or(|expected| expected == &field_type))
                     && let Some(path) = field_path(value) =>
             {
-                self.access(&path[0], Some(&path[1]), true);
+                self.access(&path[0], &path[1..], true);
                 self.flow.moved_fields.insert(path);
             }
             Expr::Ident(source)
@@ -258,9 +264,9 @@ impl State<'_> {
                         && consumes_value(t, facts)
                 }) =>
             {
-                self.access(source, None, true);
+                self.access(source, &[], true);
                 if let Some(dest) = dest {
-                    self.inherit_loans(dest, source, None);
+                    self.inherit_loans(dest, source, &[]);
                 }
                 self.flow.unreadable.insert(source.clone());
             }
@@ -272,7 +278,7 @@ impl State<'_> {
         }
     }
 
-    fn inherit_loans(&mut self, holder: &str, alias: &str, field: Option<&str>) {
+    fn inherit_loans(&mut self, holder: &str, alias: &str, fields: &[String]) {
         // Store original places at every hop, including all alternatives at a join.
         let copies: Vec<_> = self
             .flow
@@ -281,7 +287,11 @@ impl State<'_> {
             .filter(|loan| loan.holder == alias)
             .map(|loan| Loan {
                 holder: holder.into(),
-                field: loan.field.clone().or_else(|| field.map(str::to_owned)),
+                fields: if loan.fields.is_empty() {
+                    fields.to_vec()
+                } else {
+                    loan.fields.clone()
+                },
                 ..loan.clone()
             })
             .collect();
@@ -347,7 +357,7 @@ impl State<'_> {
         };
         let source = match value {
             Expr::Ident(alias) => {
-                self.inherit_loans(holder, alias, None);
+                self.inherit_loans(holder, alias, &[]);
                 if array == Some(true) && inferred {
                     self.flow.unreadable.insert(alias.clone());
                 }
@@ -371,8 +381,8 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
-                    self.inherit_loans(holder, id, None);
-                    self.access(id, None, true);
+                    self.inherit_loans(holder, id, &[]);
+                    self.access(id, &[], true);
                     self.flow.unreadable.insert(id.clone());
                     return;
                 }
@@ -402,12 +412,12 @@ impl State<'_> {
             self.types.get(root),
             Some(Typ::Named(ty)) if rust_references::decode(ty).is_some()
         ) {
-            self.inherit_loans(holder, root, field);
+            self.inherit_loans(holder, root, &field);
         }
         // A whole record is an owner like a vector or a string: a view of it
         // ends when the record is reassigned or written.
         if array.is_none()
-            && field.is_none()
+            && field.is_empty()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
                 if facts.structs.contains_key(ty.as_str())
@@ -415,10 +425,10 @@ impl State<'_> {
         {
             return;
         }
-        self.access(root, field, mutable);
+        self.access(root, &field, mutable);
         self.flow.loans.insert(Loan {
             source: root.into(),
-            field: field.map(str::to_owned),
+            fields: field,
             holder: holder.into(),
             exclusive: mutable,
         });
@@ -578,7 +588,7 @@ fn expression_result(
     match value {
         Expr::Ident(name) => {
             read(std::slice::from_ref(name), state, owner)?;
-            state.access(name, None, false);
+            state.access(name, &[], false);
         }
         // Reading one field leaves the loans on its siblings alone.
         Expr::Field { .. } if let Some((root, field)) = borrowed_place(value) => {
@@ -587,7 +597,7 @@ fn expression_result(
             } else {
                 read(std::slice::from_ref(&root.to_string()), state, owner)?;
             }
-            state.access(root, field, false);
+            state.access(root, &field, false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -649,7 +659,7 @@ fn expression_result(
                 if let Some(mutable) = array_borrow(typ)
                     && let Some((root, field)) = borrowed_place(arg)
                 {
-                    state.access(root, field, mutable);
+                    state.access(root, &field, mutable);
                     // A branch join can leave several possible source places.
                     let sources = state
                         .flow
@@ -676,7 +686,7 @@ fn expression_result(
                 if mutable_record(typ)
                     && let Some((root, field)) = borrowed_place(arg)
                 {
-                    state.access(root, field, true);
+                    state.access(root, &field, true);
                 }
             }
         }
@@ -888,7 +898,7 @@ fn expression_result(
                 && mutates_place(name)
                 && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
-                state.access(root, field, true);
+                state.access(root, &field, true);
             }
         }
     }
@@ -1035,7 +1045,7 @@ fn statement(
                 ));
             }
             if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
-                state.access(name, None, true);
+                state.access(name, &[], true);
                 state
                     .flow
                     .loans
@@ -1164,7 +1174,7 @@ fn statement(
                 {
                     read(&path, state, owner)?;
                 }
-                state.access(&path[0], Some(&path[1]), false);
+                state.access(&path[0], &path[1..], false);
                 target = Some(path);
             } else if !expression(
                 base,
@@ -1190,8 +1200,9 @@ fn statement(
             {
                 state.transfer(None, Some(&typ), value, false, context.facts);
             }
-            if let Some((root, field)) = borrowed_place(base) {
-                state.access(root, field.or(Some(name)), true);
+            if let Some((root, mut fields)) = borrowed_place(base) {
+                fields.push(name.clone());
+                state.access(root, &fields, true);
             }
             Ok(normal)
         }
@@ -1216,7 +1227,7 @@ fn statement(
                 state.transfer(None, Some(&typ), value, false, context.facts);
             }
             if let Some((root, field)) = borrowed_place(base) {
-                state.access(root, field, true);
+                state.access(root, &field, true);
             }
             Ok(true)
         }

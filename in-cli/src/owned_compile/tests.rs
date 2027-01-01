@@ -3895,6 +3895,85 @@ fn rust_tuple_of_shared_borrows_holds_each_loan() {
 }
 
 #[test]
+fn rust_nested_field_borrows_leave_sibling_fields_available() {
+    let head = "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }";
+    // rustc accepts these: a field borrowed through another field is a
+    // different place from that field's sibling.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     o.inner.m = 5;
+                     let y = *r;
+                     y + o.inner.m + 36
+                 }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn read(o: &mut Outer) -> i64 {{
+                     let r = &mut o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}
+                 fn main() -> i64 {{ read(&mut Outer {{ inner: Inner {{ n: 1, m: 2 }} }}) }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}"
+            ),
+        ),
+    ]);
+    // The record that holds the borrowed field, and the field itself, still
+    // conflict with the loan.
+    for tail in [
+        "o.inner = Inner { n: 3, m: 4 }; let y = *r; y + 41 }",
+        "let x = o.inner.n; let y = *r; x + y + 40 }",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     {tail}"
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
