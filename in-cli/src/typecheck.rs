@@ -1642,6 +1642,20 @@ impl TypeChecker {
                 args: vec![std::mem::replace(text, Expr::UnitLit)],
             };
         }
+        // A shared path reborrow keeps the same view and its original loan.
+        // Treating the text carrier as a pointer would load its first word.
+        if let Expr::Unary { op, expr: place } = expr
+            && op == crate::core_ir::rust_references::SHARED_VALUE
+            && let Expr::Call { callee, args } = place.as_mut()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+            && let [Expr::Unary { op, expr: source }] = args.as_mut_slice()
+            && op == "*"
+            && let Some(typ) = self.expr_type(source, facts, env)
+            && crate::core_ir::rust_references::shared_view(&typ)
+            && crate::core_ir::source_types::path_view(&typ)
+        {
+            *expr = std::mem::replace(source.as_mut(), Expr::UnitLit);
+        }
         // An empty slice has no first element to infer from. Materialize its
         // destination type before place lowering spills the borrowed literal.
         if policy == ResolvePolicy::RustFixedArrays

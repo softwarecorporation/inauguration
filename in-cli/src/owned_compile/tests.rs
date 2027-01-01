@@ -5917,6 +5917,28 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
 }
 
 #[test]
+fn rust_pathbuf_reborrow_preserves_display_and_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
 fn rust_format_path_buffer_moves_but_display_only_borrows() {
     if !native_backend::native_subset_host_available() {
         return;
