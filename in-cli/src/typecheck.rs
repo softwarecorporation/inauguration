@@ -3054,10 +3054,14 @@ impl TypeChecker {
                 && core_ir::string_view(receiver)
             {
                 let characters = name.starts_with(core_ir::RUST_CHAR_PATTERN);
-                if characters && competing_text_method(receiver, method) {
-                    *name = ResolutionFailure::unsupported_symbol(
-                        "Rust character search has a competing receiver method",
-                    );
+                if competing_text_method(receiver, method) {
+                    // A trait method on String wins over the built-in method
+                    // on str, whatever the argument. It cannot be bound yet,
+                    // so refuse rather than run the built-in.
+                    *name = ResolutionFailure::Unsupported(format!(
+                        "Rust str::{method} has a competing receiver method"
+                    ))
+                    .symbol();
                 } else if matches!(method, "contains" | "starts_with" | "ends_with")
                     && context.destination()
                     && let Some(failure) =

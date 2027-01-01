@@ -517,9 +517,40 @@ fn a_method_on_string_by_value_replaces_the_built_in_text_method() {
         ],
         &[
             "Rust str::replace requires a proven text receiver and two borrowed strings",
-            "Rust character search has a competing receiver method",
+            "Rust str::contains has a competing receiver method",
             "Rust str::trim has a competing receiver method",
             "Rust str::clone has a competing receiver method",
+        ],
+    );
+}
+
+#[test]
+fn a_string_pattern_search_with_a_method_on_string_is_refused() {
+    // Boundary of method binding: a trait method on String wins over the
+    // built-in search on str, whatever the argument. The compiler cannot bind
+    // a method on the built-in String yet, so it refuses the call rather than
+    // run the built-in search, which returned false where rustc runs the
+    // program's own method and returns 42.
+    check_rust_refusals(
+        &[
+            r#"trait Own{fn contains(&self,_p:&str)->bool;}
+               impl Own for std::string::String{fn contains(&self,_p:&str)->bool{true}}
+               fn main()->i64{let s=String::from("ab");if s.contains("zz"){42}else{0}}"#,
+            r#"trait Own{fn starts_with(&self,_p:&str)->bool;}
+               impl Own for std::string::String{fn starts_with(&self,_p:&str)->bool{true}}
+               fn main()->i64{let s=String::from("ab");if s.starts_with("zz"){42}else{0}}"#,
+            r#"trait Own{fn strip_prefix(&self,_p:&str)->bool;}
+               impl Own for std::string::String{fn strip_prefix(&self,_p:&str)->bool{true}}
+               fn main()->i64{let s=String::from("ab");if s.strip_prefix("zz"){42}else{0}}"#,
+            r#"trait Own{fn split_once(&self,_p:&str)->bool;}
+               impl Own for std::string::String{fn split_once(&self,_p:&str)->bool{true}}
+               fn main()->i64{let s=String::from("ab");if s.split_once("zz"){42}else{0}}"#,
+        ],
+        &[
+            "Rust str::contains has a competing receiver method",
+            "Rust str::starts_with has a competing receiver method",
+            "Rust str::strip_prefix has a competing receiver method",
+            "Rust str::split_once has a competing receiver method",
         ],
     );
 }
