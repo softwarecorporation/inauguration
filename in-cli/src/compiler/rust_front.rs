@@ -5853,10 +5853,16 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             }
             // Explicit arguments run once in source order, before any implicit
             // capture, even when the capture appears first in the template.
-            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
-            body.push(Stmt::Let(name.clone(), None, format_value(arg)));
-            Expr::Ident(name)
+            // A hex field reads the number itself, not its decimal text, so
+            // that argument is kept as it is.
+            if width.is_some() {
+                arg
+            } else {
+                let name = format!("{FORMAT_ARGUMENT}{}", body.len());
+                body.push(Stmt::Let(name.clone(), None, format_value(arg)));
+                Expr::Ident(name)
+            }
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5864,13 +5870,24 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if ident != field || field.starts_with("r#") {
                 return None;
             }
-            format_value(Expr::Ident(field.into()))
+            if width.is_some() {
+                Expr::Ident(field.into())
+            } else {
+                format_value(Expr::Ident(field.into()))
+            }
         };
         // Even a single capture must produce fresh owned text.
         if parts.is_empty() || !text.is_empty() {
             parts.push(Expr::StringLit(std::mem::take(&mut text)));
         }
-        parts.push(value);
+        parts.push(match width {
+            None => value,
+            // Lowercase hex needs the number itself, not its decimal text.
+            Some(width) => Expr::Call {
+                callee: Box::new(Expr::Ident(FORMAT_HEX.into())),
+                args: vec![value, rust_integer_literal(width.into(), "usize")],
+            },
+        });
     }
     if args.next().is_some() {
         return None;
