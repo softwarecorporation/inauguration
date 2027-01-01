@@ -6981,8 +6981,70 @@ fn rust_scalar_writes_reach_the_caller_across_reborrows_and_early_returns() {
 }
 
 #[test]
+fn rust_float_from_preserves_the_rounded_operand() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn convert(v: Option<i64>) -> Option<f64> {
+                   Some(f64::from(v? as f32))
+               }
+               fn main() -> i64 {
+                   match convert(Some(16777217)) { Some(n) => n as i64 - 16777174, None => 7 }
+               }"#,
+        ),
+        (false, "fn main() -> i64 { f64::from(42i64) as i64 }"),
+    ]);
+}
+
+#[test]
 fn rust_nested_option_try_returns_from_the_enclosing_function() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> {
+                       let trimmed = self.dir.as_deref()?.trim();
+                       Some(trimmed.len())
+                   }
+               }
+               fn main() -> i64 {
+                   let empty = Config { dir: None };
+                   let set = Config { dir: Some(String::from(" bin ")) };
+                   let bias = match empty.size() { None => 39, Some(_) => 1 };
+                   match set.size() { Some(n) => bias + n as i64, None => 7 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> { let dir = self.dir?; Some(dir.len()) }
+               }
+               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        ),
+        (
+            false,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> {
+                       let dir: &String = self.dir.as_deref()?;
+                       Some(dir.len())
+                   }
+               }
+               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        ),
+        (
+            true,
+            r#"fn convert(v: Option<i64>) -> Option<f64> {
+                   let n = v?;
+                   Some(n as f64)
+               }
+               fn main() -> i64 {
+                   let bias = match convert(None) { Some(_) => 99, None => 5 };
+                   match convert(Some(37)) { Some(n) => n as i64 + bias, None => 7 }
+               }"#,
+        ),
         (
             true,
             r#"fn read(flag: bool, v: Option<i64>) -> Option<i64> {

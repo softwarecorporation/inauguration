@@ -237,7 +237,9 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                     &types.into_iter().map(storage).collect::<Option<Vec<_>>>()?,
                 ));
             }
-            crate::core_ir::rust_integer_type_name(name).map(|_| source.clone())
+            (crate::core_ir::rust_integer_type_name(name).is_some()
+                || crate::core_ir::rust_floats::kind(source).is_some())
+            .then(|| source.clone())
         }
         Typ::Int | Typ::Bool | Typ::Float | Typ::String | Typ::Void => Some(source.clone()),
         _ => None,

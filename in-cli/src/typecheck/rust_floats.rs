@@ -229,6 +229,10 @@ fn method_call(
     } else if dot.is_some() {
         // Lookup already proved a float receiver, including any autoderef.
         None
+    } else if operation == Method::FromFloat {
+        actual.as_ref().and_then(floats::kind).is_none().then(|| {
+            ResolutionFailure::Unsupported("f64::from requires a proven float source".into())
+        })
     } else if operation != Method::FromBits {
         match actual.as_ref() {
             // An explicit f64::round path supplies the literal's width.
@@ -305,7 +309,7 @@ fn finish_method_call(
     let Expr::Call { args, .. } = expr else {
         return true;
     };
-    if method.operation != Method::FromBits
+    if !matches!(method.operation, Method::FromBits | Method::FromFloat)
         && !method.borrowed_receiver
         && resolved_arguments.is_none()
     {
@@ -345,6 +349,8 @@ fn finish_method_call(
         }
     }
     *expr = match method.operation {
+        // The source has already rounded to its own width in f64 storage.
+        Method::FromFloat => floats::value(operand, Kind::F64),
         Method::Round => {
             let mut constraints = facts.float_constraints.borrow_mut();
             let id = constraints.next_round;

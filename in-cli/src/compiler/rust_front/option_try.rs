@@ -330,6 +330,7 @@ pub(super) fn lower(
             constants: &constants,
             receiver_fields: HashMap::new(),
             shared_fields: HashMap::new(),
+            string_views: HashSet::new(),
             self_i64_sources: HashSet::new(),
             result,
             tied_return,
@@ -445,6 +446,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     }
     let mut receiver_fields = HashMap::new();
     let mut shared_fields = HashMap::new();
+    let mut string_views = HashSet::new();
     if let Some(receiver) = method.sig.receiver()
         && let syn::Type::Path(path) = implementation.self_ty.as_ref()
         && let Some(owner) = path.path.get_ident()
@@ -460,13 +462,17 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     {
         // A by-value trait method is considered before the inherent method's
         // autoref. Leave competing implementations to ordinary dot lookup.
-        let shared = receiver.reference.is_some()
+        let shared = |method: &str| {
+            receiver.reference.is_some()
             && receiver.mutability.is_none()
             && !file.items.iter().any(|item| {
                 matches!(item, syn::Item::Impl(i) if i.trait_.is_some()
                     && i.items.iter().any(|member| matches!(member, syn::ImplItem::Fn(f)
-                        if f.sig.ident == "as_ref" && f.sig.receiver().is_some_and(|r| r.reference.is_none()))))
-            });
+                        if f.sig.ident == method && f.sig.receiver().is_some_and(|r| r.reference.is_none()))))
+            })
+        };
+        let as_ref = shared("as_ref");
+        let as_deref = shared("as_deref");
         for field in &record.fields {
             if let Some(ident) = &field.ident
                 && type_aliases::attrs_presence(&field.attrs) == type_aliases::Presence::Active
@@ -474,8 +480,11 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
                 && let Carrier::Owned(Some(payload)) =
                     Carrier::source(&source, &rust_struct_field_type(&field.ty))
             {
-                if shared {
+                if as_ref {
                     shared_fields.insert(ident.to_string(), payload.clone());
+                }
+                if as_deref && source == rust_options::source_string_option() {
+                    string_views.insert(ident.to_string());
                 }
                 let copy = matches!(&payload, Typ::Int | Typ::Bool)
                     || matches!(&payload, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some());
@@ -490,6 +499,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         constants: &HashMap::new(),
         receiver_fields,
         shared_fields,
+        string_views,
         self_i64_sources,
         result: &result,
         tied_return: false,
@@ -508,6 +518,7 @@ struct Lowering<'a> {
     constants: &'a Locals,
     receiver_fields: HashMap<String, Typ>,
     shared_fields: HashMap<String, Typ>,
+    string_views: HashSet<String>,
     self_i64_sources: HashSet<String>,
     result: &'a Carrier,
     tied_return: bool,
@@ -1518,9 +1529,17 @@ impl Lowering<'_> {
                         // Only a stable shared place can be projected twice.
                         // Test its tag before taking the payload's address.
                         let mut view = None;
-                        if let Expr::Call { callee, args } = value
-                            && matches!(callee.as_ref(), Expr::Ident(id) if crate::core_ir::receiver_name(id) == Some("as_ref"))
-                            && let [place @ Expr::Field { base, name }] = args.as_slice()
+                        let mut text_view = false;
+                        if let Some([place @ Expr::Field { base, name }]) =
+                            method_args(value, "as_deref")
+                            && matches!(base.as_ref(), Expr::Ident(id) if id == "self")
+                            && self.string_views.contains(name)
+                        {
+                            view = Some(place.clone());
+                            text_view = true;
+                            carrier = Carrier::Owned(Some(rust_references::shared_str()));
+                        } else if let Some([place @ Expr::Field { base, name }]) =
+                            method_args(value, "as_ref")
                             && matches!(base.as_ref(), Expr::Ident(id) if id == "self")
                             && let Some(payload) = self.shared_fields.get(name)
                         {
@@ -1543,7 +1562,7 @@ impl Lowering<'_> {
                                 ),
                                 name: name.into(),
                             };
-                            if view.is_some() {
+                            if view.is_some() && !text_view {
                                 *value = Expr::Unary {
                                     op: rust_references::SHARED_VALUE.into(),
                                     expr: Box::new(Expr::Call {
@@ -1553,7 +1572,7 @@ impl Lowering<'_> {
                                         args: vec![field("value")],
                                     }),
                                 };
-                            } else {
+                            } else if view.is_none() {
                                 // Method lookup runs after source argument checks. Keep the
                                 // proven payload on the temporary so `?` cannot lose a borrow.
                                 body.push(Stmt::Let(
@@ -1573,6 +1592,19 @@ impl Lowering<'_> {
                                 }))],
                                 else_body: vec![],
                             });
+                            if text_view {
+                                // Coerce &String to &str only on the live path. Without the
+                                // typed binding a caller could recover an invalid &String.
+                                body.push(Stmt::Let(
+                                    temp.clone(),
+                                    payload.clone(),
+                                    Expr::Unary {
+                                        op: rust_references::SHARED_VALUE.into(),
+                                        expr: Box::new(field("value")),
+                                    },
+                                ));
+                                *value = Expr::Ident(temp);
+                            }
                             carrier = payload.as_ref().map_or(Carrier::Other, Carrier::from_type);
                         } else {
                             // Do not pass the rejected operand on as the payload of `?`.
