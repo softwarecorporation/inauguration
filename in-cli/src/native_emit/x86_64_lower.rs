@@ -1881,33 +1881,38 @@ fn lower_stmt(
         Stmt::FieldAssign {
             base, name, value, ..
         } => {
-            if let Some((pointer, offset)) = borrowed_field_place(ctx, base, name)? {
-                let typ = scalar_expr_type(
-                    &Expr::Field {
-                        base: Box::new(base.clone()),
-                        name: name.clone(),
-                    },
-                    ctx,
-                )
-                .ok_or("x86_64-lower: unknown borrowed field type")?;
-                if crate::core_ir::rust_references::aggregate_referent(&typ).is_none()
-                    && let Typ::Named(record) = typ.canonical()
-                {
-                    let schema =
-                        crate::native_emit::struct_layout::x86_fields(ctx.structs, &record)?;
-                    let fields: HashMap<_, _> = schema
-                        .iter()
-                        .rev()
-                        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
-                        .collect();
-                    store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
-                    lower_expr_into(emitter, ctx, pointer, RCX, pending_calls)?;
-                    for (index, (field, _)) in schema.iter().enumerate() {
-                        emitter.emit_insns(&x86_64::ldr64(RAX, fields[field] as u16));
-                        emitter.emit_insns(&x86_64::mov_m_r(RCX, offset + (index * 8) as i32, RAX));
-                    }
-                    return Ok(());
+            let borrowed = borrowed_field_place(ctx, base, name)?;
+            let destination = Expr::Field {
+                base: Box::new(base.clone()),
+                name: name.clone(),
+            };
+            let typ = scalar_expr_type(&destination, ctx);
+            if let Some(typ) = &typ
+                && crate::core_ir::rust_references::aggregate_referent(typ).is_none()
+                && let Typ::Named(record) = typ.canonical()
+                && (borrowed.is_some()
+                    || super::lower::field_path(&destination).is_some_and(|(local, path)| {
+                        matches!(ctx.locals.get(local), Some(StackSlot::Struct { fields }) if !fields.contains_key(&path))
+                    }))
+            {
+                // Inline fields have slots like `r._0` and `r._1`, not a slot for `r`.
+                // Read the entire source before replacing any of those slots.
+                let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, &record)?;
+                let fields: HashMap<_, _> = schema
+                    .iter()
+                    .rev()
+                    .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
+                    .collect();
+                store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
+                lower_record_address(emitter, ctx, &destination, RCX, pending_calls)?;
+                for (index, (field, _)) in schema.iter().enumerate() {
+                    emitter.emit_insns(&x86_64::ldr64(RAX, fields[field] as u16));
+                    emitter.emit_insns(&x86_64::mov_m_r(RCX, (index * 8) as i32, RAX));
                 }
+                return Ok(());
+            }
+            if let Some((pointer, offset)) = borrowed {
+                typ.ok_or("x86_64-lower: unknown borrowed field type")?;
                 let rhs = ctx.alloc_slot();
                 lower_expr_into(emitter, ctx, value, RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::str64(RAX, rhs as u16));
@@ -8639,6 +8644,25 @@ fn lowers_discarded_enum_initializer() {
     let module =
         crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
     lower_module(&module, "main").expect("discarded enum initializer needs temporary storage");
+}
+
+#[cfg(test)]
+#[test]
+fn lowers_whole_inline_array_field_assignment() {
+    let mut artifact = crate::compiler::rust_front::parse_rust_artifact_source(
+        "struct Holder<'a> { before: i64, r: [&'a i64; 2], after: i64 }
+         fn main() -> i64 {
+             let mut h = Holder { before: 3, r: [&4, &7], after: 1 };
+             h.r = [&7, &3];
+             h.before + *h.r[0] * 5 + *h.r[1] + h.after
+         }",
+        "App",
+    )
+    .unwrap();
+    crate::lower_core::desugar_module(&mut artifact.semantic);
+    let module = artifact.into_semantic();
+    lower_module(&module, "main").expect("replace the flattened array field");
+    lower_native_module(&module, "main").expect("replace the flattened array field in native code");
 }
 
 #[cfg(test)]

@@ -4682,6 +4682,7 @@ fn rust_static_copy_array_fields_support_value_reads() {
         fn main() -> i64 { let mut h = Holder { r: [&10, &20] };";
     for body in [
         "let refs = h.r; h.r[1] = &22; *refs[1] + *h.r[1]",
+        "let k = h; h.r = [&3, &7]; *k.r[1] + *h.r[0] * 5 + *h.r[1]",
         "let i = 1; *h.r[i] + 22",
     ] {
         check_rust_execution_cases(&[(true, &format!("{head} {body} }}"))]);
